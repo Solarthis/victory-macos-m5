@@ -1,0 +1,567 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 9371e05d..ca67a062 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -2491,7 +2491,11 @@ impl Host {
+         // Where each run's lists start in `lists`.
+         let mut firsts = Vec::with_capacity(runs.len());
+         let mut batch = Batch::new();
++        #[cfg(feature = "diagnostics")]
++        crate::refsplit::submission();
+         for list in runs {
++            #[cfg(feature = "diagnostics")]
++            crate::refsplit::next_list();
+             let deferring = span(K::SubDeferredTicks);
+             list.run_deferred(&mut batch);
+             drop(deferring);
+@@ -2509,6 +2513,8 @@ impl Host {
+             lists.push(list.list.cast().ok());
+         }
+         let flushing = span(K::SubDeferredTicks);
++        #[cfg(feature = "diagnostics")]
++        crate::refsplit::next_list();
+         batch.flush();
+         drop(flushing);
+         #[cfg(feature = "diagnostics")]
+@@ -4698,7 +4704,11 @@ impl HostList {
+                 // Brought up to date before the submission's lists were made.
+                 Step::Texture(..) => continue,
+                 Step::Heap(viewed) => {
+-                    crate::bindless::refresh(viewed, |s, a, l| batch.add(s, a, l));
++                    crate::bindless::refresh(viewed, |s, a, l| {
++                        #[cfg(feature = "diagnostics")]
++                        crate::refsplit::add(crate::refsplit::N::Hulls, 1);
++                        batch.add(s, a, l)
++                    });
+                     continue;
+                 }
+                 &Step::Memory(heap) => {
+@@ -5156,11 +5166,13 @@ impl Batch {
+         // `VICTORY_WIDE_REFRESH`: a flush of a few copies or more on threads
+         // of its own; else, as before, big flushes on the texture workers.
+         let wide = wide_refresh().filter(|_| work.len() >= WIDE_REFRESH_MIN);
+-        if wide.is_some()
++        let spread = wide.is_some()
+             || crate::shadow::parallel_copies_enabled()
+                 && work.len() >= 2
+-                && total_requested >= crate::shadow::PARALLEL_REFRESH_MIN_BYTES
+-        {
++                && total_requested >= crate::shadow::PARALLEL_REFRESH_MIN_BYTES;
++        #[cfg(feature = "diagnostics")]
++        let _split = crate::refsplit::flush(spread);
++        if spread {
+             type RefreshOut = Vec<(usize, usize, usize, u64)>;
+             let results: Vec<Mutex<RefreshOut>> =
+                 (0..work.len()).map(|_| Mutex::default()).collect();
+@@ -5169,7 +5181,10 @@ impl Batch {
+                 let mut out = Vec::new();
+                 for (from, to) in ranges.iter() {
+                     let started = std::time::Instant::now();
++                    #[cfg(not(feature = "diagnostics"))]
+                     let copied = shadow.update(from, to - from);
++                    #[cfg(feature = "diagnostics")]
++                    let copied = crate::refsplit::update(std::sync::Arc::as_ptr(shadow) as usize, from, to, || shadow.update(from, to - from));
+                     let us = started.elapsed().as_micros() as u64;
+                     out.push((from, to, copied, us));
+                 }
+@@ -5214,7 +5229,10 @@ impl Batch {
+             let (start, len) = shadow.range();
+             for (from, to) in ranges.iter() {
+                 let started = std::time::Instant::now();
++                #[cfg(not(feature = "diagnostics"))]
+                 let copied = shadow.update(from, to - from);
++                #[cfg(feature = "diagnostics")]
++                let copied = crate::refsplit::update(key, from, to, || shadow.update(from, to - from));
+                 let us = started.elapsed().as_micros() as u64;
+                 #[cfg(feature = "diagnostics")]
+                 {
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 0f3f7993..18a7de7c 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -37,6 +37,8 @@ mod compute;
+ pub mod console;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod copystat;
++#[cfg(all(windows, feature = "diagnostics"))]
++mod refsplit;
+ // Plain std, so its tests run everywhere.
+ mod drawcost;
+ pub use drawcost::{TRAP_KINDS, count_traps_with as drawcost_traps};
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index a8c4a21a..246b833a 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -447,6 +447,8 @@ fn account_frame(frame: u64) {
+     let (fence_waits, fence_waited) = crate::fence::take_waited();
+     let a = std::mem::take(&mut *account());
+     let blocked = held().blocked(&read_value);
++    #[cfg(all(windows, feature = "diagnostics"))]
++    crate::refsplit::frame_line(frame);
+     if crate::drawcost::on() {
+         let at_present = count_writers(&mut held(), false);
+         tracing::info!(
+diff --git a/crates/victory-gpu/src/refsplit.rs b/crates/victory-gpu/src/refsplit.rs
+new file mode 100644
+index 00000000..e0e57d17
+--- /dev/null
++++ b/crates/victory-gpu/src/refsplit.rs
+@@ -0,0 +1,350 @@
++//! Diagnostics (with the draw cost profile on): where a refresh batch's time
++//! goes, how often the same bytes are copied again within a frame, and the
++//! sizes of the copies. Counts only; one line per presented frame.
++//!
++//! Frames in odd blocks of 20 also hash every copied 64 KiB page segment
++//! ("hashed" frames), to count bytes identical to what the same segment held
++//! when last copied: take times from the other frames.
++
++use std::cell::Cell;
++use std::collections::{HashMap, HashSet};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::{LazyLock, Mutex};
++use std::time::Instant;
++
++const PAGE: usize = 64 << 10;
++
++/// Nanoseconds and counts since the last frame line.
++#[derive(Clone, Copy)]
++pub(crate) enum N {
++    /// Flushes, those spread over threads, and their wall time.
++    Flushes,
++    Spread,
++    Wall,
++    /// `Shadow::update` calls from a flush, their thread time.
++    Updates,
++    Thread,
++    /// In updates: `take_split` whole; in it the guard pages part; in that
++    /// the protection calls; byte copies; the copy's notes (saved bytes,
++    /// widened readers, snapshots); this module's own work.
++    Take,
++    Guard,
++    Protect,
++    Copy,
++    Note,
++    Diag,
++    /// Dirty heap view hulls `bindless::refresh` asked the batch for.
++    Hulls,
++    Count,
++}
++
++static C: [AtomicU64; N::Count as usize] = [const { AtomicU64::new(0) }; N::Count as usize];
++/// This frame's copies are hashed.
++static HASHING: AtomicBool = AtomicBool::new(false);
++/// The submission and the command list (or the final flush) now preparing.
++static SUBMISSION: AtomicU64 = AtomicU64::new(0);
++static LIST: AtomicU64 = AtomicU64::new(0);
++
++thread_local! {
++    /// This thread is inside a flush's `Shadow::update`.
++    static IN: Cell<bool> = const { Cell::new(false) };
++    /// The copies being made are of untracked memory.
++    static UNTRACKED: Cell<bool> = const { Cell::new(false) };
++}
++
++pub(crate) fn add(n: N, v: u64) {
++    if crate::drawcost::on() {
++        C[n as usize].fetch_add(v, Relaxed);
++    }
++}
++
++fn inside() -> bool {
++    IN.with(Cell::get)
++}
++
++/// Adds the time until dropped to `n`, on a thread inside a flush's update.
++pub(crate) struct Span(Instant, N);
++
++pub(crate) fn span(n: N) -> Option<Span> {
++    inside().then(|| Span(Instant::now(), n))
++}
++
++impl Drop for Span {
++    fn drop(&mut self) {
++        C[self.1 as usize].fetch_add(self.0.elapsed().as_nanos() as u64, Relaxed);
++    }
++}
++
++/// A flush's wall time.
++pub(crate) struct Flush(Instant);
++
++pub(crate) fn flush(spread: bool) -> Option<Flush> {
++    crate::drawcost::on().then(|| {
++        add(N::Flushes, 1);
++        add(N::Spread, u64::from(spread));
++        Flush(Instant::now())
++    })
++}
++
++impl Drop for Flush {
++    fn drop(&mut self) {
++        add(N::Wall, self.0.elapsed().as_nanos() as u64);
++    }
++}
++
++pub(crate) fn submission() {
++    SUBMISSION.fetch_add(1, Relaxed);
++    next_list();
++}
++
++pub(crate) fn next_list() {
++    LIST.fetch_add(1, Relaxed);
++}
++
++/// Runs a flush's update of one range of the copy `copy`.
++pub(crate) fn update(copy: usize, from: usize, to: usize, f: impl FnOnce() -> usize) -> usize {
++    if !crate::drawcost::on() {
++        return f();
++    }
++    IN.with(|i| i.set(true));
++    let started = Instant::now();
++    let copied = f();
++    add(N::Thread, started.elapsed().as_nanos() as u64);
++    add(N::Updates, 1);
++    IN.with(|i| i.set(false));
++    if copied > 0 {
++        let r = Range { copy, from, to, bytes: copied as u64, submission: SUBMISSION.load(Relaxed), list: LIST.load(Relaxed) };
++        lock(&LOG).ranges.push(r);
++    }
++    copied
++}
++
++/// Marks the copies made while held as of untracked memory.
++pub(crate) struct Untracked(bool);
++
++pub(crate) fn untracked() -> Untracked {
++    Untracked(UNTRACKED.with(|u| u.replace(true)))
++}
++
++impl Drop for Untracked {
++    fn drop(&mut self) {
++        UNTRACKED.with(|u| u.set(self.0));
++    }
++}
++
++/// A contiguous run `[from, to)` of title memory was just copied into the
++/// copy at `host`.
++pub(crate) fn copied(copy: usize, from: usize, to: usize, host: *const u8) {
++    if !inside() || from >= to {
++        return;
++    }
++    let started = Instant::now();
++    let (submission, list) = (SUBMISSION.load(Relaxed), LIST.load(Relaxed));
++    let hashing = HASHING.load(Relaxed);
++    let untracked = UNTRACKED.with(Cell::get);
++    let mut parts = Vec::new();
++    let mut at = from;
++    while at < to {
++        let end = ((at / PAGE + 1) * PAGE).min(to);
++        let hash = hashing.then(|| {
++            // SAFETY: the caller just wrote `to - from` bytes at `host`.
++            hash(unsafe { std::slice::from_raw_parts(host.add(at - from), end - at) })
++        });
++        let class = if untracked { 2 } else { u8::from(end - at < PAGE) };
++        parts.push(Part { copy, from: at, to: end, class, hash, submission, list });
++        at = end;
++    }
++    let mut log = lock(&LOG);
++    log.parts.append(&mut parts);
++    log.runs.push((to - from) as u64);
++    drop(log);
++    C[N::Diag as usize].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
++}
++
++fn hash(bytes: &[u8]) -> u64 {
++    const K: u64 = 0x9E37_79B9_7F4A_7C15;
++    let mut h = [1u64, 2, 3, 4];
++    let mut blocks = bytes.chunks_exact(32);
++    for b in &mut blocks {
++        for (i, h) in h.iter_mut().enumerate() {
++            let w = u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap_or_default());
++            *h = (*h ^ w).wrapping_mul(K).rotate_left(29);
++        }
++    }
++    let mut out = bytes.len() as u64;
++    for &b in blocks.remainder() {
++        out = (out ^ u64::from(b)).wrapping_mul(K).rotate_left(11);
++    }
++    h.iter().fold(out, |o, &h| (o ^ h).wrapping_mul(K).rotate_left(31))
++}
++
++struct Range {
++    copy: usize,
++    from: usize,
++    to: usize,
++    bytes: u64,
++    submission: u64,
++    list: u64,
++}
++
++struct Part {
++    copy: usize,
++    from: usize,
++    to: usize,
++    /// 0 a whole tracked page, 1 part of one, 2 untracked.
++    class: u8,
++    hash: Option<u64>,
++    submission: u64,
++    list: u64,
++}
++
++#[derive(Default)]
++struct Log {
++    ranges: Vec<Range>,
++    parts: Vec<Part>,
++    runs: Vec<u64>,
++}
++
++static LOG: LazyLock<Mutex<Log>> = LazyLock::new(Mutex::default);
++/// Hashed blocks: each segment's hash when last copied, and in which block.
++static HASHES: LazyLock<Mutex<HashMap<(usize, usize, usize), (u64, u64)>>> = LazyLock::new(Mutex::default);
++
++fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Bytes of `[from, to)` already in `set`, which takes the range.
++fn seen(set: &mut crate::ranges::Ranges, from: usize, to: usize) -> u64 {
++    let new: usize = set.missing(from, to).map(|(a, b)| b - a).sum();
++    set.insert(from, to, 0);
++    (to - from - new) as u64
++}
++
++/// The frame's line, and the next frame's hashing.
++pub(crate) fn frame_line(frame: u64) {
++    if !crate::drawcost::on() {
++        return;
++    }
++    let started = Instant::now();
++    let hashed = HASHING.load(Relaxed);
++    let log = std::mem::take(&mut *lock(&LOG));
++    let c: [u64; N::Count as usize] = C.each_ref().map(|c| c.swap(0, Relaxed));
++
++    // Ranges flushed (updates that copied): distinct and repeated.
++    let mut buffers: HashMap<usize, u64> = HashMap::new();
++    let mut ranges: HashMap<(usize, usize, usize), u64> = HashMap::new();
++    let (mut in_list, mut in_sub) = (HashSet::new(), HashSet::new());
++    let [mut list_again, mut sub_again] = [0u64; 2];
++    let mut subs = HashSet::new();
++    let mut lists = HashSet::new();
++    let [mut again_bytes, mut range_bytes] = [0u64; 2];
++    for r in &log.ranges {
++        let key = (r.copy, r.from, r.to);
++        *buffers.entry(r.copy).or_default() += 1;
++        let n = ranges.entry(key).or_default();
++        if *n > 0 {
++            again_bytes += r.bytes;
++        }
++        *n += 1;
++        range_bytes += r.bytes;
++        list_again += u64::from(!in_list.insert((r.list, key)));
++        sub_again += u64::from(!in_sub.insert((r.submission, key)));
++        subs.insert(r.submission);
++        lists.insert(r.list);
++    }
++    let buffers_more = buffers.values().filter(|&&n| n > 1).count();
++    let ranges_more = ranges.values().filter(|&&n| n > 1).count();
++
++    // Bytes: copied again in this frame (by title address in the same copy,
++    // or in any copy), within the same list, the same submission.
++    let mut by_frame: HashMap<usize, crate::ranges::Ranges> = HashMap::new();
++    let mut by_list: HashMap<(u64, usize), crate::ranges::Ranges> = HashMap::new();
++    let mut by_sub: HashMap<(u64, usize), crate::ranges::Ranges> = HashMap::new();
++    let mut by_title = crate::ranges::Ranges::default();
++    // Per class: bytes, repeated in the frame; hashed: identical, changed,
++    // not seen in this block; identical among the repeated.
++    let mut k = [[0u64; 6]; 3];
++    let [mut list_b, mut sub_b, mut title_b] = [0u64; 3];
++    let block = frame / 20;
++    let mut hashes = lock(&HASHES);
++    for p in &log.parts {
++        let (class, len) = (usize::from(p.class), (p.to - p.from) as u64);
++        let again = seen(by_frame.entry(p.copy).or_default(), p.from, p.to);
++        list_b += seen(by_list.entry((p.list, p.copy)).or_default(), p.from, p.to);
++        sub_b += seen(by_sub.entry((p.submission, p.copy)).or_default(), p.from, p.to);
++        title_b += seen(&mut by_title, p.from, p.to);
++        k[class][0] += len;
++        k[class][1] += again;
++        if let Some(h) = p.hash {
++            match hashes.insert((p.copy, p.from, p.to), (h, block)) {
++                Some((was, b)) if b == block => {
++                    if was == h {
++                        k[class][2] += len;
++                        if again == len {
++                            k[class][5] += len;
++                        }
++                    } else {
++                        k[class][3] += len;
++                    }
++                }
++                _ => k[class][4] += len,
++            }
++        }
++    }
++    if !hashed {
++        hashes.clear();
++    }
++    drop(hashes);
++    HASHING.store(((frame + 1) / 20) % 2 == 1, Relaxed);
++
++    // Contiguous runs by size: count and bytes.
++    let mut h = [[0u64; 2]; 4];
++    for &len in &log.runs {
++        let i = if len <= 4 << 10 { 0 } else if len <= 64 << 10 { 1 } else if len <= 1 << 20 { 2 } else { 3 };
++        h[i][0] += 1;
++        h[i][1] += len;
++    }
++    // Requested ranges (one update each) by bytes copied.
++    let mut u = [[0u64; 2]; 4];
++    for r in &log.ranges {
++        let len = r.bytes;
++        let i = if len <= 4 << 10 { 0 } else if len <= 64 << 10 { 1 } else if len <= 1 << 20 { 2 } else { 3 };
++        u[i][0] += 1;
++        u[i][1] += len;
++    }
++    let ns = |n: N| c[n as usize] / 1000;
++    let mut line = format!(
++        "frame={frame} hashed={} flushes={} spread={} wall_us={} updates={} thread_us={} take_us={} guard_us={} protect_us={} copy_us={} note_us={} diag_us={} hulls={} \
++         ranges={} buffers={} buffers_more={buffers_more} distinct_ranges={} ranges_more={ranges_more} list_again={list_again} sub_again={sub_again} subs={} lists={} range_bytes={range_bytes} range_again_bytes={again_bytes} \
++         again_list_b={list_b} again_sub_b={sub_b} again_title_b={title_b}",
++        u8::from(hashed),
++        c[N::Flushes as usize],
++        c[N::Spread as usize],
++        ns(N::Wall),
++        c[N::Updates as usize],
++        ns(N::Thread),
++        ns(N::Take),
++        ns(N::Guard),
++        ns(N::Protect),
++        ns(N::Copy),
++        ns(N::Note),
++        ns(N::Diag),
++        c[N::Hulls as usize],
++        log.ranges.len(),
++        buffers.len(),
++        ranges.len(),
++        subs.len(),
++        lists.len(),
++    );
++    use std::fmt::Write;
++    for (name, v) in ["whole", "part", "untracked"].iter().zip(k) {
++        for (field, v) in ["b", "again_b", "same_b", "diff_b", "new_b", "again_same_b"].iter().zip(v) {
++            let _ = write!(line, " {name}_{field}={v}");
++        }
++    }
++    for (i, (r, q)) in h.iter().zip(u).enumerate() {
++        let _ = write!(line, " run{i}_n={} run{i}_b={} req{i}_n={} req{i}_b={}", r[0], r[1], q[0], q[1]);
++    }
++    let _ = write!(line, " line_us={}", started.elapsed().as_micros());
++    tracing::info!("refresh split: {line}");
++}
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index e521eba3..e941113f 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -1463,13 +1463,19 @@ impl Shadow {
+         };
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
++        #[cfg(feature = "diagnostics")]
++        let split = crate::refsplit::span(crate::refsplit::N::Take);
+         let (runs, unmapped) = t.take_split(from, to);
+         #[cfg(feature = "diagnostics")]
++        drop(split);
++        #[cfg(feature = "diagnostics")]
+         crate::copystat::add(crate::copystat::C::WatchUs, started.elapsed().as_micros() as u64);
+         let start = self.start as usize;
+         let mut before = busy.then(|| self.before.lock().unwrap_or_else(|e| e.into_inner()));
+         let mut sync_before = |a: usize, b: usize| {
+             if let Some(before) = &mut before {
++                #[cfg(feature = "diagnostics")]
++                let _split = crate::refsplit::span(crate::refsplit::N::Note);
+                 self.sync_snapshot_in(before, a, b);
+             }
+         };
+@@ -1480,7 +1486,12 @@ impl Shadow {
+         }
+         for (a, b) in unmapped {
+             // SAFETY: inside the mapping (`take_split` cuts to the buffer).
+-            unsafe { self.data.add(a - start).write_bytes(0, b - a) };
++            {
++                #[cfg(feature = "diagnostics")]
++                let _split = crate::refsplit::span(crate::refsplit::N::Copy);
++                // SAFETY: as above.
++                unsafe { self.data.add(a - start).write_bytes(0, b - a) };
++            }
+             if self.has_widened.load(Ordering::Acquire) {
+                 self.refresh_widened(a, b);
+             }
+@@ -1492,6 +1503,8 @@ impl Shadow {
+         for (a, b) in t.untracked(from, to) {
+             #[cfg(feature = "diagnostics")]
+             let started = std::time::Instant::now();
++            #[cfg(feature = "diagnostics")]
++            let _untracked = crate::refsplit::untracked();
+             copied += self.copy(a, b);
+             sync_before(a, b);
+             #[cfg(feature = "diagnostics")]
+@@ -1530,6 +1543,8 @@ impl Shadow {
+     fn update_untracked(&self, from: usize, to: usize) -> usize {
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
++        #[cfg(feature = "diagnostics")]
++        let _untracked = crate::refsplit::untracked();
+         self.copy(from, to);
+         #[cfg(feature = "diagnostics")]
+         {
+@@ -1548,7 +1563,16 @@ impl Shadow {
+         let at = unsafe { self.data.add(from - start) };
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::transfer(crate::copystat::Path::Refresh, to - from);
+-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
++        {
++            #[cfg(feature = "diagnostics")]
++            let _split = crate::refsplit::span(crate::refsplit::N::Copy);
++            crate::host::copy_mapped(at, from as *const u8, to - from, false);
++        }
++        // The copy object, as the batch names it (its address).
++        #[cfg(feature = "diagnostics")]
++        crate::refsplit::copied(std::ptr::from_ref(self) as usize, from, to, at);
++        #[cfg(feature = "diagnostics")]
++        let _split = crate::refsplit::span(crate::refsplit::N::Note);
+         if self.has_widened.load(Ordering::Acquire) {
+             self.refresh_widened(from, to);
+         }
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 4d666c52..9a626e8e 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -1415,6 +1415,8 @@ impl Tracked {
+         let within = |p: usize| (p * PAGE).max(self.start) >= from && ((p + 1) * PAGE).min(self.end) <= to;
+         let whole: Vec<usize> = pages.iter().copied().filter(|&p| within(p)).collect();
+         let mut unmapped = Vec::new();
++        #[cfg(feature = "diagnostics")]
++        let split = crate::refsplit::span(crate::refsplit::N::Guard);
+         for batch in whole.chunks(BATCH) {
+             self.guard_taken(batch, &mut unmapped);
+         }
+@@ -1427,6 +1429,8 @@ impl Tracked {
+             }
+         }
+         #[cfg(feature = "diagnostics")]
++        drop(split);
++        #[cfg(feature = "diagnostics")]
+         {
+             let part: usize = pages
+                 .iter()
+@@ -1561,7 +1565,11 @@ impl Tracked {
+         #[cfg(feature = "diagnostics")]
+         drop(asked);
+         let pages: Vec<usize> = pages.iter().copied().filter(|p| !unguarded.contains(p)).collect();
++        #[cfg(feature = "diagnostics")]
++        let split = crate::refsplit::span(crate::refsplit::N::Protect);
+         let taken = protect_noting(&mut g, &pages, can_rest.then_some(&mut resting), unmapped);
++        #[cfg(feature = "diagnostics")]
++        drop(split);
+         let mut parts = false;
+         match part {
+             None => {

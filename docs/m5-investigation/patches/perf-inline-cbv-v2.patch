@@ -1,0 +1,264 @@
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index c6137cf0..7ac55d04 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -1340,6 +1340,32 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
+     unindexed: 0,
+ });
+ const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
++// The highest generation bit marks an inline constant buffer. Its existing
++// 64-bit record key stores a 16-byte-aligned address in bits 0..47 and
++// the byte size minus one in bits 47..63.
++const INLINE_CBV_GENERATION: u32 = 1 << 31;
++const INLINE_CBV_ADDRESS_BITS: u32 = 47;
++const INLINE_CBV_ADDRESS_MASK: u64 = (1 << INLINE_CBV_ADDRESS_BITS) - 1;
++
++fn inline_cbv_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("VICTORY_INLINE_CBV").as_deref() == Ok("1"))
++}
++
++/// Packed records use their tag word to check both halves of the payload.
++/// Table records always retain VIEW_TAG and a generation below the flag.
++fn inline_cbv_tag(lo: u32, hi: u32) -> u32 {
++    let bits = lo.rotate_left(7) ^ hi.rotate_right(9) ^ 0x232a_bead;
++    (bits ^ (bits >> 31)) | INLINE_CBV_GENERATION
++}
++
++fn view_record_valid(tag: u32, lo: u32, hi: u32) -> bool {
++    if hi & INLINE_CBV_GENERATION == 0 {
++        tag == VIEW_TAG
++    } else {
++        inline_cbv_on() && tag == inline_cbv_tag(lo, hi)
++    }
++}
+ 
+ impl View {
+     /// The resource objects the view names.
+@@ -1481,7 +1507,7 @@ pub(crate) fn forget(resource: usize) {
+             continue;
+         }
+         views.index.remove(&view);
+-        views.list[i as usize].1 = generation.wrapping_add(1).max(1);
++        views.list[i as usize].1 = (generation.wrapping_add(1) & !INLINE_CBV_GENERATION).max(1);
+         // The view's other resource (a counter) keeps a stale entry, which
+         // `forget` of that resource skips.
+         views.free.push(i);
+@@ -1540,6 +1566,15 @@ impl Drop for ViewPin {
+ /// for it.
+ #[cfg(any(windows, test))]
+ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
++    if generation & INLINE_CBV_GENERATION != 0 {
++        if !inline_cbv_on() {
++            return None;
++        }
++        let packed = (u64::from(generation & !INLINE_CBV_GENERATION) << 32) | u64::from(i);
++        let address = (packed & INLINE_CBV_ADDRESS_MASK) << 4;
++        let size = (packed >> INLINE_CBV_ADDRESS_BITS) as u32 + 1;
++        return Some(ViewPin { view: View::Constant(address, size), held: [0, 0] });
++    }
+     // `VICTORY_VIEW_LOCAL`: a view without a resource object, as kept the
+     // last time it was looked up (such an entry never changes).
+     let local = view_local::on();
+@@ -1579,9 +1614,15 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
+ /// is current, as [`view_at`] would find it (one lock for them all).
+ fn views_current_into(records: &[[u32; 3]], out: &mut Vec<bool>) {
+     out.clear();
+-    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
++    let mut views = None;
+     out.extend(records.iter().map(|&[tag, i, generation]| {
+-        tag == VIEW_TAG && views.list.get(i as usize).is_some_and(|(_, current)| *current == generation)
++        view_record_valid(tag, i, generation)
++            && (generation & INLINE_CBV_GENERATION != 0
++                || views
++                    .get_or_insert_with(|| VIEWS.read().unwrap_or_else(|e| e.into_inner()))
++                    .list
++                    .get(i as usize)
++                    .is_some_and(|(_, current)| *current == generation))
+     }));
+ }
+ 
+@@ -1594,7 +1635,7 @@ pub(crate) fn view(handle: u64) -> Option<ViewPin> {
+     }
+     // SAFETY: the handle is a descriptor slot the title passes back.
+     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+-    (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
++    view_record_valid(tag, i, generation).then(|| view_at(i, generation)).flatten()
+ }
+ 
+ /// The view recorded at `handle` and the `(generation << 32) | index` key that
+@@ -1606,7 +1647,7 @@ pub(crate) fn view_and_key(handle: u64) -> Option<(ViewPin, u64)> {
+     }
+     // SAFETY: as in `view`.
+     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+-    if tag != VIEW_TAG {
++    if !view_record_valid(tag, i, generation) {
+         return None;
+     }
+     Some((
+@@ -1627,14 +1668,30 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
+ /// `CreateConstantBufferView` with a null description. Leaving the slot
+ /// untouched would keep a stale view active.
+ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+-    let view = match words(desc) {
++    let (address, size) = match words(desc) {
+         Some([lo, hi, size, _]) => {
+             let address = u64::from(lo) | u64::from(hi) << 32;
+-            View::Constant(address, size)
++            (address, size)
+         }
+-        None => View::Constant(0, 0),
++        None => (0, 0),
+     };
+-    record(handle, view);
++    if inline_cbv_on()
++        && handle != 0
++        && address & 15 == 0
++        && address >> 4 <= INLINE_CBV_ADDRESS_MASK
++        && (1..=65536).contains(&size)
++    {
++        let packed = (u64::from(size - 1) << INLINE_CBV_ADDRESS_BITS) | (address >> 4);
++        let index = packed as u32;
++        let generation = (packed >> 32) as u32 | INLINE_CBV_GENERATION;
++        let tag = inline_cbv_tag(index, generation);
++        // SAFETY: same 12-byte descriptor record as record().
++        unsafe { (handle as *mut [u32; 3]).write_unaligned([tag, index, generation]) };
++        #[cfg(windows)]
++        mirror(handle);
++        return;
++    }
++    record(handle, View::Constant(address, size));
+ }
+ 
+ /// Copies only the defined fields of a 56-byte `ResourceDesc`, leaving struct
+@@ -2647,6 +2704,45 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    #[test]
++    fn inline_constant_buffer_records_survive_raw_copies() {
++        if std::env::var("VICTORY_INLINE_CBV").as_deref() != Ok("1") {
++            return;
++        }
++        let slot = &mut [0u64; 2];
++        let at = slot.as_mut_ptr() as u64;
++        for (address, size, inline) in [
++            (0x1_2345_6700u64, 256, true),
++            ((1u64 << 51) - 16, 65536, true),
++            (0x1_2345_6780, 256, true),
++            (0x1_2345_6788, 256, false),
++            (1u64 << 51, 256, false),
++            (0x1_2345_6700, 65537, false),
++            (0, 0, false),
++        ] {
++            let desc = [address as u32, (address >> 32) as u32, size, 0];
++            create_cbv(std::ptr::null(), &desc, at);
++            let mut copied = *slot;
++            let copy_at = copied.as_mut_ptr() as u64;
++            assert_eq!(view(copy_at).as_deref(), Some(&View::Constant(address, size)));
++            let mut current = Vec::new();
++            // SAFETY: the copied slot holds 16 bytes.
++            let [tag, i, generation] = unsafe { (copy_at as *const [u32; 3]).read_unaligned() };
++            views_current_into(&[[tag, i, generation]], &mut current);
++            assert_eq!(current, [true]);
++            assert_eq!(generation & (1 << 31) != 0, inline);
++            if inline {
++                let torn = [tag, i ^ 1, generation];
++                assert!(view(torn.as_ptr() as u64).is_none());
++                // A tagged table record can never name a packed buffer.
++                let stale = [VIEW_TAG, i, generation];
++                assert!(view(stale.as_ptr() as u64).is_none());
++                views_current_into(&[torn, stale], &mut current);
++                assert_eq!(current, [false, false]);
++            }
++        }
++    }
++
+     /// Views without a resource object are never freed, however many are
+     /// made after them: a slot written once still names its view (the
+     /// world's tables went null once #414's cap of them was reached).
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 3ca23e35..734ba669 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
+ 
+ use super::paged::Paged;
+ use super::view_cache::Owner;
+-use super::{VIEW_TAG, View, ViewPin, view_at, views_current_into, views_forgot};
++use super::{View, ViewPin, view_at, view_record_valid, views_current_into, views_forgot};
+ use crate::host::host;
+ 
+ const SYNC_BLOCK_SLOTS: u32 = 128;
+@@ -1564,7 +1564,7 @@ impl HostHeap {
+                                 unsafe { (addr as *const [u32; 3]).read_unaligned() }
+                             };
+                             let [tag, view, generation] = record;
+-                            if tag != VIEW_TAG {
++                            if !view_record_valid(tag, view, generation) {
+                                 if self.made_is_nonzero(i) {
+                                     stale.push(i);
+                                 }
+@@ -1594,7 +1594,7 @@ impl HostHeap {
+                     unsafe { (addr as *const [u32; 3]).read_unaligned() }
+                 };
+                 let [tag, view, generation] = record;
+-                if tag != VIEW_TAG {
++                if !view_record_valid(tag, view, generation) {
+                     if self.made_is_nonzero(i) {
+                         stale.push(i);
+                     }
+@@ -1730,7 +1730,7 @@ impl HostHeap {
+             // still make what it views readable.
+             // SAFETY: the handle is a descriptor slot in title memory.
+             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+-            return (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
++            return view_record_valid(tag, i, generation).then(|| view_at(i, generation)).flatten();
+         }
+         use crate::drawcost::bind::{self as bind, P};
+         let fast = bind::mark();
+@@ -1740,7 +1740,7 @@ impl HostHeap {
+         let key = u64::from(generation) << 32 | u64::from(i);
+         // Made from this record already and readable as it is (what the
+         // checks below find under the lock): nothing to make.
+-        if tag == VIEW_TAG && self.ready[index as usize].load(Ordering::Acquire) == key {
++        if view_record_valid(tag, i, generation) && self.ready[index as usize].load(Ordering::Acquire) == key {
+             let looking = bind::span(P::ViewAt);
+             let view = view_at(i, generation);
+             drop(looking);
+@@ -1785,7 +1785,7 @@ impl HostHeap {
+                     // Stamp with the exact bytes we are about to mirror
+                     // (or poison with 0 if invalid) so any future change
+                     // back to a different value is detected.
+-                    let bytes: [u8; 12] = if tag == VIEW_TAG {
++                    let bytes: [u8; 12] = if view_record_valid(tag, i, generation) {
+                         // SAFETY: `[u32; 3]` is 12 initialized bytes.
+                         unsafe { std::mem::transmute::<[u32; 3], [u8; 12]>([tag, i, generation]) }
+                     } else {
+@@ -1801,7 +1801,7 @@ impl HostHeap {
+         drop(stamping);
+         let key = u64::from(generation) << 32 | u64::from(i);
+         let looking = bind::span(P::ViewAt);
+-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
++        let view = view_record_valid(tag, i, generation).then(|| view_at(i, generation)).flatten();
+         drop(looking);
+         let Some(view) = view else {
+             // Not a view of ours (never written, or of a resource the
+@@ -2002,7 +2002,7 @@ impl HostHeap {
+         let _caller = crate::drawcost::exact::caller(crate::drawcost::exact::Caller::Publish);
+         // SAFETY: the handle is a descriptor slot in title memory.
+         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+-        if tag != VIEW_TAG || (u64::from(generation) << 32 | u64::from(i)) != key {
++        if !view_record_valid(tag, i, generation) || (u64::from(generation) << 32 | u64::from(i)) != key {
+             return false;
+         }
+         let _guard = PublishingGuard(PUBLISHING.replace(true));
+@@ -2017,7 +2017,7 @@ impl HostHeap {
+         }
+         // SAFETY: descriptor slot in title memory.
+         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+-        if tag != VIEW_TAG {
++        if !view_record_valid(tag, i, generation) {
+             return false;
+         }
+         let key = u64::from(generation) << 32 | u64::from(i);

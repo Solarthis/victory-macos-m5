@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 250" font-family="-apple-system,Helvetica,Arial,sans-serif" font-size="13">
+<rect width="760" height="250" fill="#ffffff"/>
+<text x="20" y="26" font-size="16" font-weight="600" fill="#111">One heavy frame on a MacBook Pro M5 (about 4,500 draws), milliseconds</text>
+<text x="20" y="62" fill="#333">Measured frame</text>
+<rect x="150" y="46" width="282" height="24" fill="#c2410c"/><text x="158" y="63" fill="#fff">CPU submit prepare 94</text>
+<rect x="432" y="46" width="228" height="24" fill="#1d4ed8"/><text x="440" y="63" fill="#fff">GPU wait 76</text>
+<rect x="660" y="46" width="45" height="24" fill="#6b7280"/><text x="664" y="63" fill="#fff">15</text>
+<text x="20" y="108" fill="#333">GPU work alone</text>
+<rect x="150" y="92" width="204" height="24" fill="#1d4ed8"/><text x="158" y="109" fill="#fff">68 (48 of it compute)</text>
+<text x="20" y="154" fill="#333">30 FPS budget</text>
+<rect x="150" y="138" width="100" height="24" fill="#15803d"/><text x="158" y="155" fill="#fff">33.3</text>
+<line x1="250" y1="38" x2="250" y2="172" stroke="#15803d" stroke-dasharray="4 3"/>
+<text x="20" y="200" fill="#555">Grey block: copy-back, 15 ms. Scale: 3 px per ms. Whole frames measured 185 to 280 ms depending on the save;</text>
+<text x="20" y="218" fill="#555">the bars show the parts of one frame that were profiled, in series.</text>
+</svg>

@@ -1,0 +1,592 @@
+diff --git a/crates/victory-gpu/src/bindless.rs b/crates/victory-gpu/src/bindless.rs
+index c325a762..54c9c802 100644
+--- a/crates/victory-gpu/src/bindless.rs
++++ b/crates/victory-gpu/src/bindless.rs
+@@ -167,6 +167,42 @@ pub(crate) fn spans_quick() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
+ }
+ 
++/// `VICTORY_DISJOINT_SPANS`, parsed once from the environment.
++fn disjoint_spans_experiment() -> crate::drawcost::Experiment {
++    static ON: std::sync::OnceLock<crate::drawcost::Experiment> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| crate::drawcost::Experiment::parse(std::env::var("VICTORY_DISJOINT_SPANS").ok().as_deref(), false))
++}
++
++/// Whether [`refresh`] adds a dirty copy's views as disjoint spans, holes of
++/// more than [`crate::ranges::MERGE_GAP_BYTES`] between them left out, not as
++/// one hull from the first start to the last end (`VICTORY_DISJOINT_SPANS`:
++/// `1`, or `abK` with the draw cost profile's A/B schedule; off by default).
++///
++/// After upstream 6d4e60b7 (#675) and its fix c52c59aa (#701), rewritten for
++/// the stripes here: no 64 KiB page buckets; each stripe keeps the spans of
++/// its own views per copy and kind, made again from its ranges whenever one
++/// of them comes or goes (so #701's stale bounds cannot arise), and
++/// [`refresh`] joins the stripes' spans. Every view range lies in a span by
++/// construction; anything unsure (too many ranges, spans that do not end
++/// where the hull does) takes the hull, as before.
++pub(crate) fn disjoint_spans() -> bool {
++    #[cfg(test)]
++    if let Some(on) = DISJOINT_FOR_TESTS.with(std::cell::Cell::get) {
++        return on;
++    }
++    disjoint_spans_experiment().on()
++}
++
++#[cfg(test)]
++thread_local! {
++    /// [`disjoint_spans`] for the tests of one thread.
++    pub(crate) static DISJOINT_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++/// A stripe's ranges of one copy and kind past which its spans are its hull
++/// ([`Inner::spans_of`]): remaking them is a walk of the ranges.
++const SPANS_MOST_RANGES: usize = 4096;
++
+ type Range = (usize, u64, u64, bool);
+ 
+ /// A merged range: copy, start, bytes, unordered access, the copy's bit in
+@@ -193,6 +229,10 @@ struct Inner {
+     /// lists, and remerging the world's 130,000 ranges each time cost 0.15
+     /// s per frame).
+     ends: HashMap<(usize, bool), Ends>,
++    /// Per copy and kind: the disjoint spans of this stripe's ranges
++    /// ([`disjoint_spans`]), made when asked for, dropped whenever a range
++    /// of the copy and kind comes or goes.
++    spans: HashMap<(usize, bool), Vec<(u64, u64)>>,
+ }
+ 
+ /// A copy, and the counts of its ranges' starts and ends.
+@@ -222,6 +262,7 @@ impl Inner {
+                 }
+                 // A range came or went: its copy's hull may change.
+                 if (was == 0) != (now == 0) {
++                    self.spans.remove(&(key.0, key.3));
+                     let ends = self
+                         .ends
+                         .entry((key.0, key.3))
+@@ -264,6 +305,37 @@ impl Inner {
+         }
+     }
+ 
++    /// The disjoint spans of this stripe's ranges of `key`'s copy and kind
++    /// (none if it has no hull), made again if a range came or went since:
++    /// within its hull, first start to last end, every range in one of
++    /// them. Past [`SPANS_MOST_RANGES`] ranges, or if the spans do not end
++    /// where the hull does, the hull alone.
++    fn spans_of(&mut self, key: (usize, bool)) -> &[(u64, u64)] {
++        let Some((from, len)) = self.hulls.get(&key).map(|h| (h.1, h.2)) else {
++            return &[];
++        };
++        if !self.spans.contains_key(&key) {
++            let mut ranges = Vec::new();
++            copy_ranges(self, key, &mut ranges);
++            let spans = if ranges.is_empty() || ranges.len() > SPANS_MOST_RANGES {
++                vec![(from, from + len)]
++            } else {
++                // In key order: by start.
++                let spans = crate::ranges::coalesce_intervals(
++                    ranges.into_iter(),
++                    crate::ranges::MERGE_GAP_BYTES,
++                    crate::ranges::MAX_SPANS_PER_COPY,
++                );
++                let whole = spans.first().map(|s| s.0) == Some(from) && spans.last().map(|s| s.1) == Some(from + len);
++                if whole { spans } else { vec![(from, from + len)] }
++            };
++            #[cfg(feature = "diagnostics")]
++            SPANS_MADE.fetch_add(1, Relaxed);
++            self.spans.insert(key, spans);
++        }
++        &self.spans[&key]
++    }
++
+     /// The title released the texture `resource`: the slots viewing it go.
+     fn forget(&mut self, resource: usize) {
+         if let Some(slots) = self.textures.remove(&resource) {
+@@ -702,6 +774,9 @@ impl Uploads {
+ /// Copies the title has not written since they took it are passed by: a
+ /// world submission's heaps reach ~9,000 copies, a few of them written.
+ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
++    if disjoint_spans() {
++        return refresh_disjoint(viewed, add);
++    }
+     let hull = |shadow: &Arc<Shadow>, address: u64, len: u64, uav: bool, bit: Option<u32>, add: &mut dyn FnMut(&Arc<Shadow>, usize, usize)| {
+         if !shadow.clean() && !crate::watch::clean_bit(bit) {
+             let (address, len) = if uav && shadow.marked() { shadow.page_range(address, len) } else { (address, len) };
+@@ -745,6 +820,152 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize,
+     }
+ }
+ 
++/// Sizing `VICTORY_DISJOINT_SPANS` (diagnostics, with the draw cost
++/// profile on), since the last frame line: dirty hulls [`refresh`] adds
++/// (once per copy and kind until the batch flushes that copy), their bytes,
++/// the disjoint spans of the same views and their bytes, the bytes on
++/// changed pages (with untracked parts) inside the hulls and inside the
++/// spans, microseconds the sizing took, and the refresh batches' copies:
++/// microseconds and bytes.
++#[cfg(feature = "diagnostics")]
++static SIZING: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
++
++/// A refresh batch copied `bytes` in `us` (diagnostics: [`SIZING`]).
++#[cfg(feature = "diagnostics")]
++pub(crate) fn note_flush(us: u64, bytes: u64) {
++    SIZING[7].fetch_add(us, Relaxed);
++    SIZING[8].fetch_add(bytes, Relaxed);
++}
++
++/// The view ranges of `key`'s copy and kind in `inner`, appended to `out`
++/// (in order within the stripe).
++fn copy_ranges(inner: &Inner, key: (usize, bool), out: &mut Vec<(u64, u64)>) {
++    out.extend(
++        inner
++            .ranges
++            .range((key.0, 0, 0, false)..=(key.0, u64::MAX, u64::MAX, true))
++            .filter(|((_, _, _, uav), _)| *uav == key.1)
++            .map(|(&(_, a, b, _), _)| (a, b)),
++    );
++}
++
++/// Sizes what [`refresh`] of `viewed` adds now against what disjoint spans
++/// would add ([`SIZING`]): copies and kinds in `sized` were sized since the
++/// batch last flushed them, and are passed by (added to it here).
++#[cfg(feature = "diagnostics")]
++pub(crate) fn size_spans(viewed: &Viewed, sized: &mut std::collections::HashSet<(usize, bool)>) {
++    // Only asked for (`VICTORY_DSPANS_SIZING=1`): it walks every dirty
++    // copy's ranges, time the A/B stages would both pay.
++    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !crate::drawcost::on() || !*ASKED.get_or_init(|| std::env::var_os("VICTORY_DSPANS_SIZING").is_some_and(|v| v == "1")) {
++        return;
++    }
++    let started = std::time::Instant::now();
++    let mut per: HashMap<(usize, bool), (Arc<Shadow>, Vec<(u64, u64)>)> = HashMap::new();
++    viewed.each(|inner| {
++        for (&key, (shadow, _, _, _, bit)) in &inner.hulls {
++            if sized.contains(&key) || shadow.clean() || crate::watch::clean_bit(*bit) {
++                continue;
++            }
++            let e = per.entry(key).or_insert_with(|| (shadow.clone(), Vec::new()));
++            copy_ranges(inner, key, &mut e.1);
++        }
++    });
++    let mut n = [0u64; 6];
++    for (key, (shadow, mut ranges)) in per {
++        sized.insert(key);
++        if ranges.is_empty() {
++            continue;
++        }
++        ranges.sort_unstable();
++        let widen = |(a, b): (u64, u64)| if key.1 && shadow.marked() { let (a, l) = shadow.page_range(a, b - a); (a, a + l) } else { (a, b) };
++        let hull = widen((ranges[0].0, ranges.iter().map(|r| r.1).max().unwrap_or(0)));
++        let spans = crate::ranges::coalesce_intervals(ranges.into_iter(), crate::ranges::MERGE_GAP_BYTES, crate::ranges::MAX_SPANS_PER_COPY);
++        // Widened to pages, spans may meet: joined again.
++        let spans = crate::ranges::coalesce_intervals(spans.into_iter().map(widen), 0, usize::MAX);
++        n[0] += 1;
++        n[1] += hull.1 - hull.0;
++        n[2] += spans.len() as u64;
++        n[3] += spans.iter().map(|s| s.1 - s.0).sum::<u64>();
++        n[4] += shadow.changed_bytes(hull.0, hull.1 - hull.0);
++        n[5] += spans.iter().map(|s| shadow.changed_bytes(s.0, s.1 - s.0)).sum::<u64>();
++    }
++    for (c, v) in SIZING.iter().zip(n) {
++        c.fetch_add(v, Relaxed);
++    }
++    SIZING[6].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
++}
++
++/// The frame line of [`SIZING`] (diagnostics, draw cost profile on).
++#[cfg(feature = "diagnostics")]
++pub(crate) fn spans_frame_line(frame: u64) {
++    let [hulls, hull_b, spans, span_b, hull_ch, span_ch, sizing_us, flush_us, flush_b] =
++        SIZING.each_ref().map(|c| c.swap(0, Relaxed));
++    let kb = |b: u64| b / 1024;
++    tracing::info!(
++        frame,
++        hulls,
++        hull_kb = kb(hull_b),
++        spans,
++        span_kb = kb(span_b),
++        hull_changed_kb = kb(hull_ch),
++        span_changed_kb = kb(span_ch),
++        gap_changed_kb = kb(hull_ch.saturating_sub(span_ch)),
++        sizing_us,
++        flush_us,
++        flush_kb = kb(flush_b),
++        made = SPANS_MADE.swap(0, Relaxed),
++        added = SPANS_ADDED.swap(0, Relaxed),
++        on = disjoint_spans(),
++        "disjoint spans this frame (dirty heap hulls added against disjoint spans of the same views: \
++         bytes, and bytes on changed pages; refresh batches' copies)"
++    );
++}
++
++/// [`refresh`] with [`disjoint_spans`]: each dirty copy's spans, those of
++/// every stripe joined (a hole stays out only where no stripe's view
++/// reaches it), added outside the stripes' locks.
++fn refresh_disjoint(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
++    let mut merged: HashMap<(usize, bool), (Arc<Shadow>, Vec<(u64, u64)>)> = HashMap::new();
++    let mut dirty: Vec<((usize, bool), Arc<Shadow>)> = Vec::new();
++    viewed.each(|inner| {
++        dirty.clear();
++        dirty.extend(
++            inner
++                .hulls
++                .iter()
++                .filter(|(_, (shadow, _, _, _, bit))| !shadow.clean() && !crate::watch::clean_bit(*bit))
++                .map(|(&key, h)| (key, h.0.clone())),
++        );
++        for (key, shadow) in dirty.drain(..) {
++            let spans = inner.spans_of(key);
++            merged.entry(key).or_insert_with(|| (shadow, Vec::new())).1.extend_from_slice(spans);
++        }
++    });
++    for ((_, uav), (shadow, mut spans)) in merged {
++        spans.sort_unstable();
++        let spans = crate::ranges::coalesce_intervals(
++            spans.into_iter(),
++            crate::ranges::MERGE_GAP_BYTES,
++            crate::ranges::MAX_SPANS_PER_COPY,
++        );
++        #[cfg(feature = "diagnostics")]
++        SPANS_ADDED.fetch_add(spans.len() as u64, Relaxed);
++        let marked = uav && shadow.marked();
++        for (from, to) in spans {
++            let (address, len) = if marked { shadow.page_range(from, to - from) } else { (from, to - from) };
++            add(&shadow, address as usize, len as usize);
++        }
++    }
++}
++
++/// Spans made again ([`Inner::spans_of`]) and spans [`refresh_disjoint`]
++/// added, since the last frame line (diagnostics).
++#[cfg(feature = "diagnostics")]
++static SPANS_MADE: AtomicU64 = AtomicU64::new(0);
++#[cfg(feature = "diagnostics")]
++static SPANS_ADDED: AtomicU64 = AtomicU64::new(0);
++
+ /// Per submission: the buffer range of the view currently in `index`. A
+ /// table draw may have been recorded with another view in that slot.
+ pub(crate) fn refresh_slot(
+@@ -1063,6 +1284,74 @@ void main(uint3 id : SV_DispatchThreadID) {
+         crate::shadow::unregister(at as usize, at);
+     }
+ 
++    /// `VICTORY_DISJOINT_SPANS` (upstream 6d4e60b7 #675, c52c59aa #701):
++    /// on, a hole wider than the merge gap between a copy's views stays out
++    /// of the refresh, across stripes; off, the one hull as before. A view
++    /// leaving and a new one below the new first start (#701's case) is
++    /// still refreshed, and every view's range is always in what is added.
++    #[test]
++    fn disjoint_spans_leave_out_the_holes_between_views() {
++        use crate::descriptor::View;
++        const SIZE: u64 = 4 << 20;
++        const K: u64 = 1024;
++        let memory = vec![0u8; SIZE as usize + 0x10000];
++        let at = (memory.as_ptr() as u64).next_multiple_of(0x10000);
++        crate::shadow::register(at as usize, at, SIZE);
++        if crate::shadow::find(at, SIZE).is_none() {
++            crate::shadow::unregister(at as usize, at);
++            return; // no host GPU here
++        }
++        for stripes in [true, false] {
++            STRIPES_FOR_TESTS.with(|s| s.set(Some(stripes)));
++            for on in [true, false] {
++                DISJOINT_FOR_TESTS.with(|s| s.set(Some(on)));
++                let viewed = Viewed::with_slots(64 * VIEWED_RUN as u32);
++                let c = |a: u64| View::Constant(at + a, 4096);
++                let run = VIEWED_RUN as u32;
++                let seen = || {
++                    let mut v = Vec::new();
++                    refresh(&viewed, |_, a, l| v.push((a as u64 - at, l as u64)));
++                    v.sort_unstable();
++                    v
++                };
++                let covers = |v: &[(u64, u64)], a: u64, l: u64| v.iter().any(|&(f, n)| f <= a && a + l <= f + n);
++                viewed.set(1, Some(&c(0)), true);
++                viewed.set(run + 2, Some(&c(32 * K)), true);
++                viewed.set(2 * run + 3, Some(&c(SIZE - 4096)), true);
++                let v = seen();
++                if on {
++                    assert_eq!(v, [(0, 36 * K), (SIZE - 4096, 4096)], "stripes={stripes}");
++                } else {
++                    assert_eq!(v, [(0, SIZE)], "stripes={stripes}");
++                }
++                // The low view leaves; a new one below the new first start.
++                viewed.set(1, None, true);
++                viewed.set(3 * run + 4, Some(&c(16 * K)), true);
++                let v = seen();
++                for (a, l) in [(16 * K, 4096), (32 * K, 4096), (SIZE - 4096, 4096)] {
++                    assert!(covers(&v, a, l), "on={on} stripes={stripes}: {a:#x} not refreshed, got {v:x?}");
++                }
++                if on {
++                    assert_eq!(v, [(16 * K, 20 * K), (SIZE - 4096, 4096)], "stripes={stripes}");
++                }
++                // Within one stripe as well: a second view far from the first.
++                viewed.set(3 * run + 5, Some(&c(SIZE / 2)), true);
++                let v = seen();
++                assert!(covers(&v, SIZE / 2, 4096), "{v:x?}");
++                if on {
++                    assert_eq!(v.len(), 3, "{v:x?}");
++                }
++                for slot in [run + 2, 2 * run + 3, 3 * run + 4, 3 * run + 5] {
++                    viewed.set(slot, None, true);
++                }
++                assert!(seen().is_empty());
++            }
++        }
++        DISJOINT_FOR_TESTS.with(|s| s.set(None));
++        STRIPES_FOR_TESTS.with(|s| s.set(None));
++        crate::shadow::unregister(at as usize, at);
++    }
++
+     /// In stripes (`VICTORY_VIEWED_STRIPES`, on and off): a copy's hull is
+     /// the union of what slots in every stripe view of it, and a texture
+     /// viewed in several stripes is one texture, released from all of them.
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 9371e05d..687ec502 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -4698,6 +4698,8 @@ impl HostList {
+                 // Brought up to date before the submission's lists were made.
+                 Step::Texture(..) => continue,
+                 Step::Heap(viewed) => {
++                    #[cfg(feature = "diagnostics")]
++                    crate::bindless::size_spans(viewed, &mut batch.sized);
+                     crate::bindless::refresh(viewed, |s, a, l| batch.add(s, a, l));
+                     continue;
+                 }
+@@ -4871,6 +4873,10 @@ struct Batch {
+     /// Table slot steps of the submission's lists not looked up yet
+     /// (`VICTORY_SLOT_BATCH`, [`Batch::resolve_slots`]).
+     slots: Vec<(std::sync::Arc<crate::bindless::Viewed>, u32)>,
++    /// Copies and kinds `crate::bindless::size_spans` sized since this batch
++    /// last flushed them (diagnostics).
++    #[cfg(feature = "diagnostics")]
++    sized: std::collections::HashSet<(usize, bool)>,
+ }
+ 
+ /// Whether a title copy keeps the pending refreshes it cannot change
+@@ -5153,6 +5159,12 @@ impl Batch {
+         let mut total = 0;
+         #[cfg(feature = "diagnostics")]
+         let mut counted = crate::copystat::hold();
++        #[cfg(feature = "diagnostics")]
++        for (shadow, _) in &work {
++            let key = std::sync::Arc::as_ptr(shadow) as usize;
++            self.sized.remove(&(key, false));
++            self.sized.remove(&(key, true));
++        }
+         // `VICTORY_WIDE_REFRESH`: a flush of a few copies or more on threads
+         // of its own; else, as before, big flushes on the texture workers.
+         let wide = wide_refresh().filter(|_| work.len() >= WIDE_REFRESH_MIN);
+@@ -5188,6 +5200,7 @@ impl Batch {
+                 for (from, to, copied, us) in done.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                     #[cfg(feature = "diagnostics")]
+                     {
++                        crate::bindless::note_flush(us, copied as u64);
+                         counted.range(from, to - from, us, 0);
+                         self.summary
+                             .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
+@@ -5218,6 +5231,7 @@ impl Batch {
+                 let us = started.elapsed().as_micros() as u64;
+                 #[cfg(feature = "diagnostics")]
+                 {
++                    crate::bindless::note_flush(us, copied as u64);
+                     counted.range(from, to - from, us, 0);
+                     self.summary
+                         .record(from as u64, (to - from) as u64, shadow.gpu(from as u64));
+@@ -7618,6 +7632,38 @@ mod batch {
+         done(pb, Some(b));
+     }
+ 
++    /// From upstream 6d4e60b7 (#675): disjoint heap spans
++    /// (`VICTORY_DISJOINT_SPANS`) go through the batch apart, the hole
++    /// between them is neither copied nor made current, and a later ask
++    /// inside the hole still copies it.
++    #[test]
++    fn disjoint_heap_spans_skip_the_hole_and_keep_current_exact() {
++        use crate::descriptor::View;
++        const PAGES: usize = 16;
++        let Some((p, copy)) = plain(PAGES) else {
++            return; // no host GPU here
++        };
++        crate::bindless::DISJOINT_FOR_TESTS.with(|on| on.set(Some(true)));
++        let viewed = crate::bindless::Viewed::default();
++        viewed.set(1, Some(&View::Constant(p as u64, 4096)), true);
++        viewed.set(2, Some(&View::Constant((p + 32 * 1024) as u64, 4096)), true);
++        viewed.set(3, Some(&View::Constant((p + (PAGES - 1) * PAGE) as u64, 4096)), true);
++        let mut batch = Batch::default();
++        crate::bindless::refresh(&viewed, |s, a, l| batch.add(s, a, l));
++        crate::bindless::DISJOINT_FOR_TESTS.with(|on| on.set(None));
++        assert_eq!(batch.refreshes.len(), 1, "one copy, one entry");
++        assert_eq!(
++            batch.refreshes[0].1.iter().collect::<Vec<_>>(),
++            [(p, p + 36 * 1024), (p + (PAGES - 1) * PAGE, p + (PAGES - 1) * PAGE + 4096)]
++        );
++        assert_eq!(batch.flush(), 36 * 1024 + 4096);
++        let mid = p + 8 * PAGE;
++        batch.add(&copy, mid, PAGE);
++        assert_eq!(batch.flush(), PAGE, "the hole was not made current");
++        drop(viewed);
++        done(p, Some(copy));
++    }
++
+     fn done(p: usize, copy: Option<Arc<Shadow>>) {
+         crate::shadow::unregister(p, p as u64);
+         drop(copy);
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index a8c4a21a..b9f25a75 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -448,6 +448,8 @@ fn account_frame(frame: u64) {
+     let a = std::mem::take(&mut *account());
+     let blocked = held().blocked(&read_value);
+     if crate::drawcost::on() {
++        #[cfg(feature = "diagnostics")]
++        crate::bindless::spans_frame_line(frame);
+         let at_present = count_writers(&mut held(), false);
+         tracing::info!(
+             frame,
+diff --git a/crates/victory-gpu/src/ranges.rs b/crates/victory-gpu/src/ranges.rs
+index 3e5f1228..583e9896 100644
+--- a/crates/victory-gpu/src/ranges.rs
++++ b/crates/victory-gpu/src/ranges.rs
+@@ -8,6 +8,51 @@ use std::collections::BinaryHeap;
+ #[cfg(any(feature = "diagnostics", test))]
+ use std::fmt;
+ 
++/// Largest gap between two of a host copy's heap view ranges that are still
++/// refreshed as one span (`VICTORY_DISJOINT_SPANS`): 256 KiB, four tracker
++/// pages. From upstream 6d4e60b7 (#675).
++pub(crate) const MERGE_GAP_BYTES: u64 = 256 * 1024;
++
++/// Most disjoint spans kept per host copy and kind; past it the two spans
++/// with the smallest gap between them are joined first, so the widest holes
++/// stay out (upstream 6d4e60b7, #675).
++pub(crate) const MAX_SPANS_PER_COPY: usize = 16;
++
++/// Joins ascending half-open `[from, to)` ranges (sorted by start) whose
++/// gaps are at most `gap`, then joins the smallest gaps until at most `most`
++/// remain (upstream 6d4e60b7's `coalesce_intervals`).
++pub(crate) fn coalesce_intervals(sorted: impl Iterator<Item = (u64, u64)>, gap: u64, most: usize) -> Vec<(u64, u64)> {
++    let mut out: Vec<(u64, u64)> = Vec::new();
++    for (from, to) in sorted {
++        if from >= to {
++            continue;
++        }
++        if let Some(last) = out.last_mut()
++            && from <= last.1.saturating_add(gap)
++        {
++            last.1 = last.1.max(to);
++            continue;
++        }
++        out.push((from, to));
++    }
++    let cap = most.max(1);
++    while out.len() > cap {
++        let mut best = 0usize;
++        let mut best_gap = u64::MAX;
++        for i in 0..out.len() - 1 {
++            let g = out[i + 1].0.saturating_sub(out[i].1);
++            if g < best_gap {
++                best_gap = g;
++                best = i;
++            }
++        }
++        let next_to = out[best + 1].1;
++        out[best].1 = out[best].1.max(next_to);
++        out.remove(best + 1);
++    }
++    out
++}
++
+ /// Byte ranges `[from, to)`, in order and apart: ranges that touch or
+ /// overlap are one. A few per host copy, so a vector is the cheapest set.
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+@@ -445,4 +490,26 @@ mod tests {
+             assert_eq!(rebuilt, bits, "step {step}");
+         }
+     }
++
++    #[test]
++    fn coalesce_intervals_skips_large_hole_and_respects_gap_and_cap() {
++        use super::{MAX_SPANS_PER_COPY, MERGE_GAP_BYTES, coalesce_intervals};
++        const BASE: u64 = 0x1000_0000;
++        const SIZE: u64 = 160 << 20;
++        let three = [(BASE, BASE + 4096), (BASE + 32 * 1024, BASE + 36 * 1024), (BASE + SIZE - 4096, BASE + SIZE)];
++        let spans = coalesce_intervals(three.into_iter(), MERGE_GAP_BYTES, MAX_SPANS_PER_COPY);
++        assert_eq!(spans, vec![(BASE, BASE + 36 * 1024), (BASE + SIZE - 4096, BASE + SIZE)]);
++        // The single hull of today.
++        assert_eq!(coalesce_intervals(three.into_iter(), u64::MAX, 1), vec![(BASE, BASE + SIZE)]);
++        // At the gap they join, one byte over they stay apart.
++        let at = coalesce_intervals([(0, 4096), (4096 + MERGE_GAP_BYTES, 8192 + MERGE_GAP_BYTES)].into_iter(), MERGE_GAP_BYTES, 16);
++        assert_eq!(at, vec![(0, 8192 + MERGE_GAP_BYTES)]);
++        let over = [(0, 4096), (4096 + MERGE_GAP_BYTES + 1, 8192 + MERGE_GAP_BYTES + 1)];
++        assert_eq!(coalesce_intervals(over.into_iter(), MERGE_GAP_BYTES, 16), over.to_vec());
++        // Capped: the smallest gap goes, the 100 MiB hole stays.
++        let capped = coalesce_intervals([(0, 4096), (1 << 20, (1 << 20) + 4096), (101 << 20, (101 << 20) + 4096)].into_iter(), MERGE_GAP_BYTES, 2);
++        assert_eq!(capped, vec![(0, (1 << 20) + 4096), (101 << 20, (101 << 20) + 4096)]);
++        // Overlapping and nested ranges are one.
++        assert_eq!(coalesce_intervals([(0, 100), (10, 20), (50, 300)].into_iter(), 0, 16), vec![(0, 300)]);
++    }
+ }
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index e521eba3..f34d62e5 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -1375,6 +1375,24 @@ impl Shadow {
+         t.unchanged(from, to)
+     }
+ 
++    /// About the bytes [`Shadow::update`] of `[address, address + len)`
++    /// would copy now: those on changed pages and untracked parts (all of
++    /// it for memory not tracked; none for aliased copies) (diagnostics).
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn changed_bytes(&self, address: u64, len: u64) -> u64 {
++        if self.aliased {
++            return 0;
++        }
++        let (from, to) = (address.max(self.start), address.saturating_add(len).min(self.start + self.len));
++        if from >= to {
++            return 0;
++        }
++        match &self.tracked {
++            Some(t) => t.changed_bytes(from as usize, to as usize),
++            None => to - from,
++        }
++    }
++
+     /// At submission: copies what changed of `[address, address + len)`
+     /// since it was last copied (all of it if the memory is not
+     /// write-watched). Returns the bytes copied.
+diff --git a/crates/victory-gpu/src/watch.rs b/crates/victory-gpu/src/watch.rs
+index 4d666c52..9cfff4ca 100644
+--- a/crates/victory-gpu/src/watch.rs
++++ b/crates/victory-gpu/src/watch.rs
+@@ -1660,6 +1660,28 @@ impl Tracked {
+         self.changed.2
+     }
+ 
++    /// Bytes of `[from, to)` on pages in the changed set, and its parts
++    /// that are not tracked (copied whole at each use): about what a take of
++    /// the range copies (diagnostics: sizing `VICTORY_DISJOINT_SPANS`).
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn changed_bytes(&self, from: usize, to: usize) -> u64 {
++        let (from, to) = (from.max(self.start), to.min(self.end));
++        if from >= to {
++            return 0;
++        }
++        let mut bytes: u64 =
++            self.untracked.iter().map(|&(a, b)| b.min(to).saturating_sub(a.max(from)) as u64).sum();
++        if self.clean() {
++            return bytes;
++        }
++        let changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
++        for &page in changed.range(from / PAGE..to.div_ceil(PAGE)) {
++            let (a, b) = ((page * PAGE).max(from), ((page + 1) * PAGE).min(to));
++            bytes += b.saturating_sub(a) as u64;
++        }
++        bytes
++    }
++
+     /// From ScarlettMac 4921b7e6: whether no page of `[from, to)` is in the
+     /// changed set, so that [`Tracked::take`] of the range would find
+     /// nothing (`VICTORY_SYNC_EPOCH`, `crate::shadow::Shadow::synced`). A

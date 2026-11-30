@@ -1,0 +1,87 @@
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index 141120b1..a11f7e8c 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -206,7 +206,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+             })
+             .clone()
+     };
+-    // Written outside the lock every pipeline creation takes.
++    // Logged and written outside the lock every pipeline creation takes.
++    if created && stage == "compute" {
++        let (entry, threads) = compute_entry(bytes).unwrap_or(("?", [0; 3]));
++        tracing::info!(hash = %shader.hash, entry, ?threads, bytes = bytes.len(), "compute program");
++    }
+     #[cfg(windows)]
+     if created {
+         spill(&shader, full.as_bytes());
+@@ -216,6 +220,33 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+     shader
+ }
+ 
++/// A compute container's entry-point name and thread-group size, from its
++/// `PSV0` part: the runtime info's size and the info (52 bytes here: the
++/// three group dimensions at 36, the name's string-table offset at 48), the
++/// resource count, then if any a stride and the resources, then the string
++/// table's size and the table. None if the container is not laid out so.
++fn compute_entry(bytes: &[u8]) -> Option<(&str, [u32; 3])> {
++    use victory_shader::{Container, FourCC};
++    let psv = Container::parse(bytes).ok()?.part(FourCC::PSV0)?.data;
++    let word = |at: usize| -> Option<u32> { Some(u32::from_le_bytes(psv.get(at..at.checked_add(4)?)?.try_into().ok()?)) };
++    let info = word(0)? as usize;
++    if info < 52 {
++        return None;
++    }
++    let mut at = info.checked_add(4)?;
++    let resources = word(at)? as usize;
++    at += 4;
++    if resources > 0 {
++        let stride = word(at)? as usize;
++        at = at.checked_add(4)?.checked_add(resources.checked_mul(stride)?)?;
++    }
++    let size = word(at)? as usize;
++    let table = psv.get(at + 4..)?.get(..size)?;
++    let name = table.get(word(4 + 48)? as usize..)?.split(|&b| b == 0).next()?;
++    let name = std::str::from_utf8(name).ok().filter(|n| !n.is_empty())?;
++    Some((name, [word(4 + 36)?, word(4 + 40)?, word(4 + 44)?]))
++}
++
+ /// Folder for shader containers kept on disk until translated
+ /// (`VICTORY_SPILL_SHADERS=1`): the title passes tens of thousands of
+ /// distinct containers and draws with a few hundred, and holding them all
+@@ -1348,6 +1379,35 @@ mod tests {
+ #[cfg(all(test, windows))]
+ mod depth_bounds_test;
+ 
++#[cfg(test)]
++mod compute_entry_tests {
++    use super::compute_entry;
++
++    #[test]
++    fn a_compute_containers_entry_name_and_group_size_are_read() {
++        let mut info = [0u32; 13];
++        info[9..13].copy_from_slice(&[32, 2, 1, 1]);
++        let table = b"\0CS_Resolve_14a87528_Wrapped\0\0\0\0";
++        // One resource of 16 bytes before the string table.
++        let mut psv: Vec<u8> = [52].iter().chain(&info).chain(&[1, 16, 0, 0, 0, 0]).chain(&[table.len() as u32])
++            .flat_map(|w: &u32| w.to_le_bytes())
++            .collect();
++        psv.extend_from_slice(table);
++        // A container of that one part.
++        let mut c = b"DXBC".to_vec();
++        c.resize(0x18, 0);
++        for w in [0x2c + psv.len() as u32, 1, 0x24] {
++            c.extend_from_slice(&w.to_le_bytes());
++        }
++        c.extend_from_slice(b"PSV0");
++        c.extend_from_slice(&(psv.len() as u32).to_le_bytes());
++        c.extend_from_slice(&psv);
++        assert_eq!(compute_entry(&c), Some(("CS_Resolve_14a87528_Wrapped", [32, 2, 1])));
++        assert_eq!(compute_entry(&c[..c.len() - 8]), None);
++        assert_eq!(compute_entry(b"nope"), None);
++    }
++}
++
+ #[cfg(test)]
+ mod ray_only_tests {
+     use super::RayOnly;

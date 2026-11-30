@@ -1,0 +1,626 @@
+diff --git a/crates/victory-gpu/src/bindless.rs b/crates/victory-gpu/src/bindless.rs
+index c325a762..fcc8a39e 100644
+--- a/crates/victory-gpu/src/bindless.rs
++++ b/crates/victory-gpu/src/bindless.rs
+@@ -745,6 +745,38 @@ pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize,
+     }
+ }
+ 
++/// Every buffer range the view in `index` (with `None`, each of the heap's
++/// views' hulls) reaches, clean or not (`VICTORY_EARLY_SUBMIT`'s plan;
++/// read-only).
++pub(crate) fn view_ranges(viewed: &Viewed, index: Option<u32>, mut f: impl FnMut(&Arc<Shadow>, usize, usize)) {
++    match index {
++        Some(index) => {
++            let inner = viewed.lock_slot(index);
++            if let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(&index) {
++                f(shadow, *address as usize, *len as usize);
++            }
++        }
++        None => viewed.each(|inner| {
++            for (shadow, address, len, _, _) in inner.hulls.values() {
++                f(shadow, *address as usize, *len as usize);
++            }
++        }),
++    }
++}
++
++/// Whether shaders may write through one of the heap's unordered access
++/// views into a copy whose writes are marked (`victory_shader::emit`,
++/// "Write marks"): such writes land in the one mark bitmap and are not
++/// declared ranges (`VICTORY_EARLY_SUBMIT`'s plan; read-only).
++pub(crate) fn writes_marked(viewed: &Viewed) -> bool {
++    let mask = viewed.uav_stripes.load(std::sync::atomic::Ordering::Acquire);
++    let mut found = false;
++    viewed.each_masked(mask, |_, inner| {
++        found = found || inner.hulls.values().any(|(shadow, _, _, uav, _)| *uav && shadow.marked());
++    });
++    found
++}
++
+ /// Per submission: the buffer range of the view currently in `index`. A
+ /// table draw may have been recorded with another view in that slot.
+ pub(crate) fn refresh_slot(
+diff --git a/crates/victory-gpu/src/hold.rs b/crates/victory-gpu/src/hold.rs
+index 772b1f22..b6874a87 100644
+--- a/crates/victory-gpu/src/hold.rs
++++ b/crates/victory-gpu/src/hold.rs
+@@ -367,11 +367,14 @@ impl<S> Held<S> {
+     /// The unmet waits of each queue's head segment that cannot run, and
+     /// marks those heads seen; with `new_only`, heads seen before are left
+     /// out.
+-    pub(crate) fn blocked_heads(&mut self, new_only: bool, read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<Vec<ValueWait>> {
++    pub(crate) fn blocked_heads(&mut self, new_only: bool, read: &dyn Fn(u64, u8) -> Option<u64>) -> Vec<(S, Vec<ValueWait>)>
++    where
++        S: Clone,
++    {
+         self.queues
+             .iter_mut()
+             .filter_map(|(_, items)| {
+-                let (Item::Segment(_, waits), _, _, seen) = items.front_mut()? else {
++                let (Item::Segment(head, waits), _, _, seen) = items.front_mut()? else {
+                     return None;
+                 };
+                 if new_only && *seen {
+@@ -382,7 +385,7 @@ impl<S> Held<S> {
+                     return None;
+                 }
+                 *seen = true;
+-                Some(unmet)
++                Some((head.clone(), unmet))
+             })
+             .collect()
+     }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 9371e05d..638daa2b 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1218,6 +1218,65 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    /// `VICTORY_EARLY_SUBMIT`'s plan: each reject reason, nothing for a
++    /// list of refreshes and shader writes clear of what is in flight, and
++    /// no side effects (no range declared busy, nothing copied).
++    #[test]
++    fn early_plan_names_each_reject_and_changes_nothing() {
++        use super::EarlyReject as R;
++        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
++        let Some(host) = host() else { return };
++        let len = 0x40000usize;
++        // SAFETY: fresh committed allocation, freed below.
++        let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
++        assert_ne!(p, 0);
++        crate::shadow::register(0x9200, p as u64, len as u64);
++        let shadow = crate::shadow::find(p as u64, len as u64).expect("shadow");
++        let new = || host.new_list().expect("list");
++        // Clear: a refresh and a shader write, nothing in flight.
++        let clear = new();
++        clear.defer_refresh(&shadow, p, 0x1000);
++        clear.defer_gpu_write(&shadow, p + 0x20000, 0x100, false);
++        assert_eq!(clear.early_plan(&[]), 0);
++        assert!(!shadow.busy(p + 0x20000, 0x100, false), "the plan declares nothing");
++        // A value write in flight that lands in the copied buffer.
++        assert_eq!(clear.early_plan(&[(p as u64 + 8, 1, 8)]), R::WrittenCopied.bit());
++        assert_eq!(clear.early_plan(&[(0x1000, 1, 8)]), 0, "outside every copy");
++        // In flight: shader writes over the refreshed range and the written one.
++        shadow.writing(p + 0x800, 0x10, false);
++        assert_eq!(clear.early_plan(&[]), R::RefreshBusy.bit());
++        shadow.copy_back(p + 0x800, 0x10);
++        shadow.writing(p + 0x20080, 0x10, false);
++        assert_eq!(clear.early_plan(&[]), R::GpuWriteOverlap.bit());
++        shadow.copy_back(p + 0x20080, 0x10);
++        // Marked writes compare at page grain.
++        assert!(shadow.busy(p + 0x20080, 0x10, false) == false);
++        shadow.writing(p + 0x20200, 0x10, false);
++        assert!(!shadow.busy(p + 0x20000, 0x100, false));
++        assert!(shadow.busy(p + 0x20000, 0x100, true), "same 64 KiB page");
++        shadow.copy_back(p + 0x20200, 0x10);
++        assert_eq!(clear.early_plan(&[]), 0, "copied back: clear again");
++        clear.close();
++        // Kinds the first version leaves on today's path.
++        let copy = new();
++        let mut dst = [0u8; 16];
++        let src = [1u8; 16];
++        copy.defer_copy(dst.as_mut_ptr(), src.as_ptr(), 16);
++        assert_eq!(copy.early_plan(&[]), R::Copy.bit());
++        copy.close();
++        let work = new();
++        work.defer_host(|| {});
++        assert_eq!(work.early_plan(&[]), R::Host.bit());
++        assert!(!work.writes_at_retire());
++        work.defer_after(|| {});
++        assert!(work.writes_at_retire());
++        work.close();
++        assert_eq!(dst, [0; 16], "nothing ran");
++        crate::shadow::unregister(0x9200, p as u64);
++        // SAFETY: our allocation.
++        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
++    }
++
+     #[test]
+     fn bind_pipeline_deduplicates_kept_objects_until_reset() {
+         let Some(host) = host() else { return };
+@@ -1791,6 +1850,9 @@ enum Step {
+     Slot(std::sync::Arc<crate::bindless::Viewed>, u32),
+     /// Work that writes host memory only.
+     Host(Box<dyn Fn() + Send>),
++    /// Zeroes the list's own indirect-work budget words (host address),
++    /// taking what the clamps noted in its last run first.
++    Budget(usize),
+     /// Shaders write a range (address, bytes) of a buffer's host copy;
+     /// whether they mark the pages they write (no snapshot then), and
+     /// whether their program uses title memory (then the range is withheld
+@@ -1808,6 +1870,67 @@ enum Step {
+     Memory(usize),
+ }
+ 
++/// Why a held segment cannot be prepared while the submission before it
++/// still runs (`VICTORY_EARLY_SUBMIT`'s plan, [`HostList::early_plan`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum EarlyReject {
++    /// A title copy, move or fill on the CPU.
++    Copy,
++    /// Opaque host work.
++    Host,
++    /// A page-table heap (`crate::memory`).
++    Memory,
++    /// A texture to bring up to date (uploads).
++    Texture,
++    /// Declared shader writes overlapping one sent and not copied back.
++    GpuWriteOverlap,
++    /// A range to refresh overlapping sent shader writes not copied back.
++    RefreshBusy,
++    /// A sent value write lands in title memory a host copy holds, in a
++    /// range the list's shaders may read.
++    WrittenCopied,
++    /// A sent submission writes title memory at its retirement.
++    AfterWork,
++    /// Not one submission in flight (none, or more).
++    Depth,
++    /// Its shaders mark the pages they write (the one mark bitmap the
++    /// sent submission's copy-back takes).
++    MarkedWrites,
++    /// A sent submission's shaders mark pages: not declared busy, so a
++    /// refresh could take title bytes over them.
++    MarkedInFlight,
++    /// Split marks or more than one group in the submission.
++    Marks,
++    /// Lost to a change between the plan and the lock.
++    Raced,
++}
++
++impl EarlyReject {
++    pub(crate) const ALL: [EarlyReject; 13] = [
++        Self::Copy,
++        Self::Host,
++        Self::Memory,
++        Self::Texture,
++        Self::GpuWriteOverlap,
++        Self::RefreshBusy,
++        Self::WrittenCopied,
++        Self::AfterWork,
++        Self::MarkedWrites,
++        Self::MarkedInFlight,
++        Self::Depth,
++        Self::Marks,
++        Self::Raced,
++    ];
++    pub(crate) const NAMES: [&'static str; 13] = [
++        "copy", "host", "memory", "texture", "gpuwrite-overlap", "refresh-busy", "written-copied", "after-work",
++        "marked-writes", "marked-in-flight", "depth", "marks", "raced",
++    ];
++
++    pub(crate) const fn bit(self) -> u32 {
++        1 << self as u32
++    }
++}
++
+ /// What a list does on the CPU when it is submitted: copies between host
+ /// memory regions (title buffers, upload buffers and buffer copies), and
+ /// the upload buffers its GPU commands read, kept until the list is reset.
+@@ -1850,6 +1973,9 @@ struct Deferred {
+     /// Work done once the list has run, before the bottom-of-pipe writes
+     /// (title memory shaders wrote at addresses they computed goes back).
+     after: Vec<Box<dyn Fn() + Send>>,
++    /// Whether some of `after` may write memory (not only keep objects
++    /// alive, [`HostList::defer_keep`]).
++    after_writes: bool,
+     /// Asked once the list has run, before anything goes back: whether its
+     /// shaders read title memory with no copy (`crate::memory`); then what
+     /// they wrote through views does not go back either.
+@@ -1885,6 +2011,11 @@ pub fn host_mesh_support() -> Option<MeshSupport> {
+ }
+ 
+ impl Host {
++    /// Whether a submission is with the retire thread (sent, not retired).
++    pub(crate) fn is_retiring(&self) -> bool {
++        self.retiring.load(Ordering::Acquire)
++    }
++
+     pub(crate) fn mesh_support(&self) -> MeshSupport {
+         static MESH: OnceLock<MeshSupport> = OnceLock::new();
+         *MESH.get_or_init(|| {
+@@ -4327,7 +4458,17 @@ impl HostList {
+     /// Runs `work` once the list has run (each submission), before its
+     /// bottom-of-pipe writes.
+     pub(crate) fn defer_after(&self, work: impl Fn() + Send + 'static) {
+-        self.deferred().after.push(Box::new(work));
++        let mut deferred = self.deferred();
++        deferred.after.push(Box::new(work));
++        deferred.after_writes = true;
++    }
++
++    /// Keeps `what` alive until the list has run (dropped with the list's
++    /// after-work at its reset): writes nothing.
++    pub(crate) fn defer_keep(&self, what: impl Send + 'static) {
++        self.deferred().after.push(Box::new(move || {
++            let _ = &what;
++        }));
+     }
+ 
+     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
+@@ -4352,6 +4493,90 @@ impl HostList {
+             .collect()
+     }
+ 
++    /// Whether work runs at the list's retirement that writes title memory
++    /// before its bottom-of-pipe writes (`after` work, texture read-backs):
++    /// a submission prepared before it lands would read what it replaces.
++    pub(crate) fn writes_at_retire(&self) -> bool {
++        let d = self.deferred();
++        d.after_writes || !d.texture_backs.is_empty()
++    }
++
++    /// Whether the list's shaders may mark the pages they write (declared
++    /// marked writes, or unordered views of a heap into marked copies).
++    pub(crate) fn writes_marked(&self) -> bool {
++        self.deferred().copies.iter().any(|step| match step {
++            Step::GpuWrite(_, _, _, marked, _) => *marked,
++            Step::Heap(viewed) => crate::bindless::writes_marked(viewed),
++            _ => false,
++        })
++    }
++
++    /// `VICTORY_EARLY_SUBMIT`'s plan: whether the list could be prepared
++    /// while the submissions sent before it (their value writes `written`)
++    /// still run, as a set of [`EarlyReject`] bits (0: it could). Read-only:
++    /// it takes locks and reads, and copies, marks and makes nothing.
++    pub(crate) fn early_plan(&self, written: &[crate::hold::ValueWrite]) -> u32 {
++        use EarlyReject as R;
++        let why = std::cell::Cell::new(0u32);
++        let not = |r: R| why.set(why.get() | r.bit());
++        // Sent value writes into title memory a copy holds: whether a range
++        // the list's shaders may read (clean or not) covers one; the copy
++        // would miss the value.
++        let written: Vec<(usize, usize)> = written
++            .iter()
++            .filter(|&&(at, _, bytes)| crate::shadow::copied_at(at, u64::from(bytes)))
++            .map(|&(at, _, bytes)| (at as usize, at as usize + usize::from(bytes)))
++            .collect();
++        let mut covers = |_: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
++            if written.iter().any(|&(a, b)| a < address.saturating_add(len) && b > address) {
++                not(R::WrittenCopied);
++            }
++        };
++        let mut range = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
++            if shadow.busy(address, len, false) {
++                not(R::RefreshBusy);
++            }
++        };
++        let deferred = self.deferred();
++        for step in &deferred.copies {
++            match step {
++                Step::Copy(..) | Step::Move(..) | Step::Fill(..) => not(R::Copy),
++                Step::Host(_) => not(R::Host),
++                // The list's own words; its last run is over.
++                Step::Budget(_) => {}
++                Step::Memory(_) => not(R::Memory),
++                Step::Texture(..) => not(R::Texture),
++                Step::Refresh(shadow, address, len) => {
++                    range(shadow, *address, *len);
++                    covers(shadow, *address, *len);
++                }
++                Step::Slot(viewed, index) => {
++                    crate::bindless::refresh_slot(viewed, *index, &mut range);
++                    if !written.is_empty() {
++                        crate::bindless::view_ranges(viewed, Some(*index), &mut covers);
++                    }
++                }
++                Step::Heap(viewed) => {
++                    crate::bindless::refresh(viewed, &mut range);
++                    if !written.is_empty() {
++                        crate::bindless::view_ranges(viewed, None, &mut covers);
++                    }
++                }
++                Step::GpuWrite(shadow, address, len, marked, _) => {
++                    covers(shadow, *address, *len);
++                    if shadow.busy(*address, *len, *marked) {
++                        not(R::GpuWriteOverlap);
++                    }
++                }
++            }
++        }
++        drop(deferred);
++        if self.writes_marked() {
++            not(R::MarkedWrites);
++        }
++        why.get()
++    }
++
+     /// The memory values the list waits for before it starts.
+     pub(crate) fn waits(&self) -> Vec<crate::hold::ValueWait> {
+         self.deferred().waits.clone()
+@@ -4486,13 +4711,7 @@ impl HostList {
+             // SAFETY: the list's own mapped words, written before it runs.
+             // The two after the budget hold what the clamps noted in the
+             // list's last run (`crate::indirect::rest`): taken, then zeroed.
+-            deferred.copies.push(Step::Host(Box::new(move || unsafe {
+-                let words = at as *mut u32;
+-                crate::indirect::note_refused(words.add(1).read_volatile(), words.add(2).read_volatile());
+-                for k in 0..3 {
+-                    words.add(k).write_volatile(0);
+-                }
+-            })));
++            deferred.copies.push(Step::Budget(at));
+         }
+         // SAFETY: a live buffer.
+         Some(unsafe { buffer.GetGPUVirtualAddress() })
+@@ -4624,7 +4843,7 @@ impl HostList {
+                 match step {
+                     Step::Refresh(..) | Step::Slot(..) => C::StepRefreshUs,
+                     Step::Copy(..) | Step::Move(..) | Step::Fill(..) => C::StepCopyUs,
+-                    Step::Host(_) => C::StepWorkUs,
++                    Step::Host(_) | Step::Budget(_) => C::StepWorkUs,
+                     Step::GpuWrite(..) => C::StepGpuWriteUs,
+                     Step::Texture(..) => C::StepTextureUs,
+                     Step::Heap(_) => C::StepHeapUs,
+@@ -4672,6 +4891,20 @@ impl HostList {
+                     crate::bindless::refresh_slot(viewed, *index, |s, a, l| batch.add(s, a, l));
+                     continue;
+                 }
++                &Step::Budget(at) => {
++                    // SAFETY: the list's own mapped words, written before it
++                    // runs. The two after the budget hold what the clamps
++                    // noted in the list's last run (`crate::indirect::rest`):
++                    // taken, then zeroed.
++                    unsafe {
++                        let words = at as *mut u32;
++                        crate::indirect::note_refused(words.add(1).read_volatile(), words.add(2).read_volatile());
++                        for k in 0..3 {
++                            words.add(k).write_volatile(0);
++                        }
++                    }
++                    continue;
++                }
+                 Step::Host(work) => {
+                     work();
+                     #[cfg(feature = "diagnostics")]
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 77a24994..0ea64a2d 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -363,10 +363,7 @@ fn leave(to: Option<std::sync::Arc<crate::host::HostList>>, uploads: Vec<Upload>
+     // SAFETY: only dropped, with the host list, after it has run.
+     unsafe impl Send for Kept {}
+     if let Some(held) = to {
+-        let kept = Kept(uploads, state);
+-        held.defer_after(move || {
+-            let _ = &kept;
+-        });
++        held.defer_keep(Kept(uploads, state));
+     }
+ }
+ 
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index a8c4a21a..f6a2c5f8 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -230,8 +230,11 @@ pub(crate) fn pump_retired(moved_a_fence: bool) {
+ 
+ /// The value writes of lists sent to the host GPU and not yet made, by list
+ /// (diagnostics: where a blocked head's writer is).
++/// Each with whether the list writes title memory at its retirement
++/// ([`crate::host::HostList::writes_at_retire`]) and whether its shaders
++/// mark pages ([`crate::host::HostList::writes_marked`]).
+ #[cfg(windows)]
+-type Sent = Vec<(usize, Vec<crate::hold::ValueWrite>)>;
++type Sent = Vec<(usize, Vec<crate::hold::ValueWrite>, bool, bool)>;
+ 
+ #[cfg(windows)]
+ static SENT: std::sync::Mutex<Sent> = std::sync::Mutex::new(Vec::new());
+@@ -248,8 +251,10 @@ fn note_sent(list: &crate::host::HostList) {
+         return;
+     }
+     let writes = list.value_writes();
+-    if !writes.is_empty() {
+-        sent().push((std::ptr::from_ref(list) as usize, writes));
++    let at_retire = list.writes_at_retire();
++    let marked = list.writes_marked();
++    if !writes.is_empty() || at_retire || marked {
++        sent().push((std::ptr::from_ref(list) as usize, writes, at_retire, marked));
+     }
+ }
+ 
+@@ -265,23 +270,72 @@ pub(crate) fn note_written(list: &crate::host::HostList) {
+     }
+ }
+ 
++/// `VICTORY_EARLY_SUBMIT`'s plan over newly blocked heads whose writer is
++/// sent (diagnostics, `VICTORY_DRAWCOST=1`): heads planned, heads that
++/// could go early, and heads each reason rejects (a head may have several).
++#[cfg(windows)]
++#[derive(Clone, Copy, Default)]
++struct EarlyPlans {
++    planned: u32,
++    eligible: u32,
++    rejects: [u32; crate::host::EarlyReject::ALL.len()],
++    /// Heads each reason alone rejects.
++    sole: [u32; crate::host::EarlyReject::ALL.len()],
++}
++
+ /// Counts blocked heads (only those not counted before, with `new_only`) by
+-/// where their writer is: sent, held, unknown.
++/// where their writer is: sent, held, unknown; with `new_only`, plans those
++/// whose writer is sent.
+ #[cfg(windows)]
+-fn count_writers(held: &mut Holding, new_only: bool) -> [u32; 3] {
++fn count_writers(held: &mut Holding, new_only: bool) -> ([u32; 3], EarlyPlans) {
+     let mut counts = [0; 3];
++    let mut plans = EarlyPlans::default();
+     // Held while memory is read: no write leaves the list meanwhile.
+     let sent = sent();
+     let heads = held.blocked_heads(new_only, &read_value);
+     if heads.is_empty() {
+-        return counts;
++        return (counts, plans);
+     }
+     let in_flight: Vec<crate::hold::ValueWrite> = sent.iter().flat_map(|s| s.1.iter().copied()).collect();
++    let at_retire = sent.iter().any(|s| s.2);
++    let marked = sent.iter().any(|s| s.3);
+     let queued: Vec<crate::hold::ValueWrite> = held.held_segments().flat_map(|s| s.value_writes()).collect();
+-    for unmet in heads {
+-        counts[crate::hold::writer(&unmet, &in_flight, &queued, &read_value) as usize] += 1;
++    let mut sent_heads = Vec::new();
++    for (head, unmet) in heads {
++        let writer = crate::hold::writer(&unmet, &in_flight, &queued, &read_value);
++        counts[writer as usize] += 1;
++        if new_only && writer == crate::hold::Writer::Sent {
++            sent_heads.push(head);
++        }
++    }
++    drop(sent);
++    use crate::host::EarlyReject as R;
++    let retiring = crate::host::host().is_some_and(|h| h.is_retiring());
++    for head in sent_heads {
++        let mut why = head.early_plan(&in_flight);
++        if at_retire {
++            why |= R::AfterWork.bit();
++        }
++        if marked {
++            why |= R::MarkedInFlight.bit();
++        }
++        if !retiring {
++            why |= R::Depth.bit();
++        }
++        plans.planned += 1;
++        if why == 0 {
++            plans.eligible += 1;
++        }
++        for (i, r) in R::ALL.iter().enumerate() {
++            if why & r.bit() != 0 {
++                plans.rejects[i] += 1;
++                if why == r.bit() {
++                    plans.sole[i] += 1;
++                }
++            }
++        }
+     }
+-    counts
++    (counts, plans)
+ }
+ 
+ /// How many items queues hold, if the held-work lock is free (`None`: a
+@@ -379,10 +433,14 @@ fn pump(held: &mut Holding, why: Why) {
+         }
+     }
+     if crate::drawcost::on() {
+-        let new = count_writers(held, true);
++        let (new, plans) = count_writers(held, true);
+         if new != [0; 3] {
+             let mut a = account();
+             a.writers.iter_mut().zip(new).for_each(|(sum, n)| *sum += n);
++            a.early.planned += plans.planned;
++            a.early.eligible += plans.eligible;
++            a.early.rejects.iter_mut().zip(plans.rejects).for_each(|(sum, n)| *sum += n);
++            a.early.sole.iter_mut().zip(plans.sole).for_each(|(sum, n)| *sum += n);
+         }
+     }
+     // Once work stays held, a timer tests it every 2 ms: memory the title
+@@ -427,6 +485,8 @@ struct Account {
+     /// Heads newly found blocked, by where their writer was: sent, held,
+     /// unknown (`VICTORY_DRAWCOST=1`).
+     writers: [u32; 3],
++    /// The early plans of those whose writer was sent.
++    early: EarlyPlans,
+ }
+ 
+ #[cfg(windows)]
+@@ -448,7 +508,28 @@ fn account_frame(frame: u64) {
+     let a = std::mem::take(&mut *account());
+     let blocked = held().blocked(&read_value);
+     if crate::drawcost::on() {
+-        let at_present = count_writers(&mut held(), false);
++        let (at_present, _) = count_writers(&mut held(), false);
++        let rejects: Vec<String> = crate::host::EarlyReject::NAMES
++            .iter()
++            .zip(a.early.rejects)
++            .filter(|(_, n)| *n > 0)
++            .map(|(name, n)| format!("{name}={n}"))
++            .collect();
++        let sole: Vec<String> = crate::host::EarlyReject::NAMES
++            .iter()
++            .zip(a.early.sole)
++            .filter(|(_, n)| *n > 0)
++            .map(|(name, n)| format!("{name}={n}"))
++            .collect();
++        tracing::info!(
++            frame,
++            planned = a.early.planned,
++            eligible = a.early.eligible,
++            rejects = rejects.join(" "),
++            sole = sole.join(" "),
++            "early plans this frame (VICTORY_EARLY_SUBMIT: newly blocked heads whose writer was sent, those that \
++             could be prepared before it retires, and heads each reason rejects)"
++        );
+         tracing::info!(
+             frame,
+             new = ?a.writers,
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index e521eba3..3cc1bee6 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -1330,6 +1330,20 @@ impl Shadow {
+         }
+     }
+ 
++    /// Whether a submission sent to the host GPU and not yet copied back
++    /// declared shader writes ([`Shadow::writing`]) overlapping `[address,
++    /// address + len)`; with `pages`, compared at 64 KiB page grain
++    /// (`VICTORY_EARLY_SUBMIT`'s plan: read-only).
++    pub(crate) fn busy(&self, address: usize, len: usize, pages: bool) -> bool {
++        if self.aliased {
++            return false;
++        }
++        let page = if pages { PAGE } else { 1 };
++        let (from, to) = (address & !(page - 1), address.saturating_add(len).next_multiple_of(page));
++        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
++        pending.iter().any(|&(a, b)| (a & !(page - 1)) < to && b.next_multiple_of(page) > from)
++    }
++
+     /// Whether the title wrote none of the copy's memory since the copy took
+     /// it (tracked memory only): [`Shadow::update`] would copy nothing.
+     pub(crate) fn clean(&self) -> bool {
+@@ -2092,6 +2106,22 @@ fn enclosing(map: &BTreeMap<(u64, usize), Entry>, span: u64, address: u64, end:
+         .map(|(k, _)| *k)
+ }
+ 
++/// Whether `[address, address + len)` lies in title memory a host copy
++/// holds or may be made of: a title buffer, an aliased region or a window
++/// copy (`VICTORY_EARLY_SUBMIT`'s plan: a bottom-of-pipe write there may
++/// have to reach a copy; read-only, makes nothing).
++pub(crate) fn copied_at(address: u64, len: u64) -> bool {
++    let end = address.saturating_add(len.max(1));
++    if find_aliased(address, end).is_some() {
++        return true;
++    }
++    if enclosing(&buffers_read(), MAX_SPAN.load(Ordering::Relaxed), address, end).is_some() {
++        return true;
++    }
++    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
++    enclosing_window(&loose, LOOSE_SPAN.load(Ordering::Relaxed), address, end).is_some()
++}
++
+ /// Zero-copy title regions aliased onto host buffers (`crate::alias`), by start address.
+ static ALIASED: RwLock<BTreeMap<u64, Arc<Shadow>>> = RwLock::new(BTreeMap::new());
+ static ALIASED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
