@@ -24,8 +24,15 @@ use super::*;
 ///
 /// `None`: a read in divergent code may see a write made in divergent code
 /// since the last barrier. A write in divergent code after a read there gets
-/// no barrier, as before.
-pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(usize, usize)>> {
+/// no barrier, as before. With `loose` ([`super::local::loose_lds`]) such a
+/// read gets none either: the halves then meet only in the blocks around it,
+/// and a value one half wrote there may reach the other late.
+pub(crate) fn split_wave_barriers(
+    p: &Program,
+    st: &Structured,
+    loose: bool,
+    ladder: Option<&Ladder>,
+) -> Option<Set<(usize, usize)>> {
     /// LDS accesses since the last barrier.
     #[derive(Clone, Copy, Default, PartialEq)]
     struct Since {
@@ -56,7 +63,7 @@ pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(u
     };
     let n = p.blocks.len();
     let succ = |b: usize| p.blocks[b].exit.successors();
-    let step = in_step(p, st);
+    let step = in_step(p, st, ladder);
     let divergent_writes = (0..n).any(|b| {
         !step[b]
             && p.blocks[b]
@@ -83,13 +90,15 @@ pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(u
                 };
                 // A read of what another lane may have written; a write over
                 // what another lane may have yet to read.
+                // In lockstep a write is also kept after the earlier
+                // writes, which the console orders and two host waves do not.
                 let stale = reads && since.written;
-                let early = writes && since.read;
+                let early = writes && (since.read || st.waves.is_some() && since.written);
                 if stale || early {
                     if step[b] {
                         at.insert((b, i));
                         since = Since::default();
-                    } else if stale {
+                    } else if stale && !loose {
                         return None;
                     }
                 }
@@ -116,6 +125,17 @@ pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(u
     }
 }
 
+/// What more than plain scalar code [`in_step`] takes as alike for a rung
+/// of the ladder (`super::super::wave32`).
+pub(crate) struct Ladder {
+    /// The group is one console wave whose halves exchange: a lane mask read
+    /// as a number where it is written in step, and a first-lane or lane read
+    /// in step, give both halves the console wave's value.
+    pub one_wave: bool,
+    /// First-lane reads of waterfall loops, each lane's own.
+    pub waterfall: Set<Value>,
+}
+
 /// Per block, whether every lane of the group runs it together, the same
 /// number of times, however the host splits the group into waves, so that a
 /// group barrier can go there: outside the region of every branch whose
@@ -130,7 +150,16 @@ pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(u
 /// Scalars are assumed alike until shown otherwise (a loop counter needs
 /// itself), and the regions and the scalars are narrowed together to a
 /// fixed point. With an indirect branch, the blocks each lane runs once.
-pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
+///
+/// In lockstep ([`crate::structure::lockstep`], one console wave a group,
+/// [`lockstep_eligible`]) every branch goes the way the wave goes, so every
+/// block is one. For a ladder's rung ([`Ladder`]) more scalars are alike:
+/// spills read back, and in a group of one console wave what the halves
+/// exchange.
+pub(crate) fn in_step(p: &Program, st: &Structured, ladder: Option<&Ladder>) -> Vec<bool> {
+    if st.waves.is_some() {
+        return vec![true; p.blocks.len()];
+    }
     let Some(regions) = halves::branch_regions(st) else {
         return once_per_lane(p);
     };
@@ -154,6 +183,19 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
             _ => true,
         }
     };
+    // Where each value is written (inputs: the entry).
+    let def: Map<Value, usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, block)| {
+            block
+                .phis
+                .iter()
+                .map(move |f| (f.value, b))
+                .chain(block.insts.iter().flat_map(move |i| i.writes.iter().map(move |w| (w.1, b))))
+        })
+        .collect();
     let mut alike: Set<Value> = p
         .inputs
         .iter()
@@ -203,12 +245,40 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
                 }
             }
             for inst in &block.insts {
+                // A lane mask read as a number: the console wave's, where
+                // its ballot is exchanged (written in step).
+                let ballot = |v: Value| {
+                    ladder.is_some_and(|l| l.one_wave)
+                        && (st.masks.contains_key(&v) || st.highs.contains_key(&v))
+                        && step[def.get(&v).copied().unwrap_or(0)]
+                };
                 let from = inst
                     .reads
                     .iter()
-                    .all(|&(r, v)| scalar(r) && !mask(r) && alike.contains(&v));
+                    .all(|&(r, v)| ballot(v) || scalar(r) && !mask(r) && alike.contains(&v));
                 if from && !own(inst) {
                     next.extend(inst.writes.iter().filter(|w| scalar(w.0)).map(|w| w.1));
+                    continue;
+                }
+                let Some(ladder) = ladder else {
+                    continue;
+                };
+                for &(r, w) in &inst.writes {
+                    if !scalar(r) {
+                        continue;
+                    }
+                    // A spilled SGPR read back is the SGPR.
+                    let restored = st.restored.get(&w).is_some_and(|v| alike.contains(v));
+                    // In step, the console wave's first lane or the lane
+                    // named, exchanged.
+                    let exchanged = ladder.one_wave
+                        && step[b]
+                        && matches!(inst.name(), "v_readfirstlane_b32" | "v_readlane_b32")
+                        && !st.restored.contains_key(&w)
+                        && !ladder.waterfall.contains(&w);
+                    if restored || exchanged {
+                        next.insert(w);
+                    }
                 }
             }
         }
@@ -217,6 +287,28 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
         }
         alike = next;
     }
+}
+
+/// Whether a compute program can run in lockstep
+/// ([`crate::structure::lockstep`]): its group is one console wave64, whose
+/// two 32-lane halves share one scalar program on the console, and nothing in
+/// it gives the halves scalars of their own (hardware state, messages,
+/// scalar atomics, coherent scalar loads) or jumps where a register says.
+pub(crate) fn lockstep_eligible(p: &Program, threads: [u32; 3]) -> bool {
+    p.wave64
+        && threads.iter().product::<u32>() == 64
+        && p.blocks.iter().all(|b| {
+            !matches!(b.exit, Exit::Indirect)
+                && b.insts.iter().all(|inst| {
+                    let name = inst.name();
+                    !(name.starts_with("s_getreg")
+                        || name.starts_with("s_sendmsg")
+                        || name.starts_with("s_atomic")
+                        || name.starts_with("s_buffer_atomic")
+                        || name.contains("waveid")
+                        || matches!(&inst.fields, Fields::Smem { cache, .. } if cache.glc))
+                })
+        })
 }
 
 /// Per block, whether each lane of the group runs it exactly once: no cycle

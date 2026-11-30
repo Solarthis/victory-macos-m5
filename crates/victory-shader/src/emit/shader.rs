@@ -103,6 +103,10 @@ pub const VIEW_WRITES_BYTES: u32 = ATOMIC_LOCKS_GAVE_UP_AT + 4;
 pub(crate) mod flags {
     pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// 16-bit types, and that they are real 16-bit ones, not minimum
+    /// precision.
+    pub const LOW_PRECISION: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// UAVs in a vertex, geometry or mesh program.
@@ -623,6 +627,27 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // `VICTORY_GUARD_SINK=1`: runs of guarded writes keep one select;
+        // the others are read by nothing and not written (before the flags,
+        // which follow what is written).
+        if super::guard_sink() {
+            #[cfg(test)]
+            let before = self.m.live_counts();
+            let rewrote = self.m.sink_guards();
+            #[cfg(test)]
+            {
+                let after = self.m.live_counts();
+                super::SINK_COUNTS.with(|counts| {
+                    let mut n = counts.get();
+                    for (k, v) in [1, u64::from(rewrote > 0), before.0, after.0, before.1, after.1].into_iter().enumerate() {
+                        n[k] += v;
+                    }
+                    counts.set(n);
+                });
+            }
+            #[cfg(not(test))]
+            let _ = rewrote;
+        }
         // The flags of what lowering made, as the module writes it: what only
         // unread values or never-taken edges used is not written.
         let uses = self.m.uses();
@@ -998,6 +1023,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

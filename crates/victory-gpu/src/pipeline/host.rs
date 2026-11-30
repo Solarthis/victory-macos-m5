@@ -219,7 +219,7 @@ impl GraphicsState {
                 15 => {
                     self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
                     for f in &mut self.targets.RTFormats {
-                        f.0 = crate::resource::pc_format(f.0 as u32) as i32;
+                        f.0 = crate::resource::target_format(f.0 as u32) as i32;
                     }
                 }
                 16 => {
@@ -286,6 +286,15 @@ impl GraphicsState {
             BackFace: d.BackFace,
             DepthBoundsTestEnable: true.into(),
         })
+    }
+
+    /// Whether these are a pass over the screen's draws: no vertex input, no
+    /// depth or stencil. Such passes fill tables once; their shaders are few.
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
     /// The vertex buffer slots the input layout reads.
@@ -445,7 +454,7 @@ impl HostPipeline {
         // limit are re-translated together with their paired pixel shader,
         // pruning outputs the pixel shader never reads.
         let linked = mesh.filter(|_| super::link_mesh_outputs()).and_then(|ms| {
-            let bytes = victory_shader::emit::mesh_outputs(&ms.translated()?.host.dxil)?.bytes();
+            let bytes = victory_shader::emit::metal_mesh_output_bytes(&ms.translated()?.host.dxil)?;
             if bytes <= victory_shader::emit::METAL_MESH_OUTPUT_BYTES {
                 return None;
             }
@@ -461,19 +470,16 @@ impl HostPipeline {
             }
             None => stages,
         };
+        // Linked or not: what the host pipeline is made from has to fit.
         if super::refuse_over_limit_mesh()
             && let Some((ms, _)) = stages.iter().find(|(_, v)| *v == D3D12_SHADER_VISIBILITY_MESH)
             && let Some(t) = ms.translated()
-            // The larger of the packed count and the aligned layout: shaders
-            // the packed count puts under the limit (34,816 bytes aligned,
-            // #172) still hang the queue.
-            && let Some(bytes) = victory_shader::emit::mesh_outputs(&t.host.dxil)
-                .map(|o| o.bytes())
-                .max(metal_mesh_bytes(&t.host.dxil))
+            && let Some(bytes) = victory_shader::emit::metal_mesh_output_bytes(&t.host.dxil)
             && bytes > victory_shader::emit::METAL_MESH_OUTPUT_BYTES
         {
             tracing::warn!(
                 ?shaders,
+                key = %super::make::key(shaders, g),
                 bytes,
                 "mesh outputs over Metal's 32 KiB after linking: pipeline refused \
                  (VICTORY_MESH_OVER_LIMIT=1 makes it)"
@@ -708,18 +714,37 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             );
-            let ms = Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(0));
-            let made = match depth_with_bounds {
+            // `direct` compiles it anew, past the pipeline library.
+            let create = |direct: bool| match depth_with_bounds {
                 Some(depth) => stream_pipeline(
-                    &host.device, &root, ms, code(1), g,
+                    &host.device, &root, Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(0)),
+                    code(1), g,
                     Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
-                    &name,
+                    (!direct).then_some(name.as_str()),
                 ),
                 None => stream_pipeline(
-                    &host.device, &root, ms, code(1), g,
+                    &host.device, &root, Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(0)),
+                    code(1), g,
                     Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
-                    &name,
+                    (!direct).then_some(name.as_str()),
                 ),
+            };
+            let (made, refused) = match victory_shader::emit::HostLog::from_env() {
+                Some(log) => {
+                    let (made, refused) = log.watch(create);
+                    let refused = refused.unwrap_or_else(|e| {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            tracing::warn!(
+                                error = %e,
+                                "VICTORY_HOST_LOG cannot be read: D3DMetal's refusals go unseen"
+                            );
+                        });
+                        None
+                    });
+                    (made, refused)
+                }
+                None => (create(false), None),
             };
             let pso = match made {
                 Ok(pso) => pso,
@@ -729,7 +754,39 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, "host mesh pipeline");
+            // D3D12 reports success for a pipeline D3DMetal turns into a
+            // no-op: take its word from the host log, else count as it does.
+            let bytes = stages
+                .first()
+                .and_then(|(s, _)| s.translated())
+                .and_then(|t| victory_shader::emit::metal_mesh_output_bytes(&t.host.dxil));
+            let over = bytes.filter(|&b| {
+                b > victory_shader::emit::METAL_MESH_OUTPUT_BYTES
+                    && crate::shader_cache::under_wine()
+            });
+            if let Some(size) = refused.or(over) {
+                tracing::warn!(
+                    ?shaders,
+                    key = %super::make::key(shaders, Some(g)),
+                    bytes = size,
+                    limit = victory_shader::emit::METAL_MESH_OUTPUT_BYTES,
+                    reported_by_metal = refused.is_some(),
+                    "host mesh pipeline inert: made, but Metal makes it a no-op and its draws \
+                     draw nothing"
+                );
+                // Metal's own word drops the pipeline; the count alone lets
+                // `VICTORY_MESH_OVER_LIMIT=1` keep it.
+                if refused.is_some() {
+                    return None;
+                }
+            } else {
+                tracing::info!(
+                    ?shaders,
+                    key = %super::make::key(shaders, Some(g)),
+                    bytes,
+                    "host mesh pipeline"
+                );
+            }
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
@@ -821,7 +878,7 @@ impl HostPipeline {
             stream_pipeline(
                 &host.device, &root, vertex, desc.PS, g,
                 Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth),
-                &name,
+                Some(&name),
             )
         } else {
             super::library::pipeline(
@@ -903,7 +960,8 @@ fn stream_pipeline<S, D>(
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
     depth: Sub<D>,
-    name: &str,
+    // The pipeline library's name for it; `None` creates it without one.
+    name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     #[repr(C)]
     struct Stream<S, D> {
@@ -941,12 +999,16 @@ fn stream_pipeline<S, D>(
         pPipelineStateSubobjectStream: (&raw mut stream).cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
+    // SAFETY: the stream holds whole subobjects pointing at live data.
+    let create = || unsafe { device.CreatePipelineState(&desc) };
+    let Some(name) = name else {
+        return create();
+    };
     super::library::pipeline(
         name,
-        // SAFETY: the stream holds whole subobjects pointing at live data.
-        |library, name| unsafe { library.LoadPipeline(name, &desc) },
         // SAFETY: as above.
-        || unsafe { device.CreatePipelineState(&desc) },
+        |library, name| unsafe { library.LoadPipeline(name, &desc) },
+        create,
     )
 }
 
@@ -1005,63 +1067,6 @@ fn root_signature(
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
-}
-
-/// Output bytes as Apple's Metal counts them for a translated mesh shader
-/// (measured on D3DMetal): per vertex, clip/cull distances, position, then
-/// remaining outputs in signature order, aligned to own size; same for
-/// primitives; multiplied by declared max counts.
-pub(crate) fn metal_mesh_bytes(dxil: &[u8]) -> Option<u32> {
-    let u32_at = |b: &[u8], at: usize| {
-        b.get(at..at + 4)
-            .map(|v| u32::from_le_bytes(v.try_into().expect("4 bytes")) as usize)
-    };
-    let part = |name: &[u8; 4]| {
-        (0..u32_at(dxil, 28)?).find_map(|i| {
-            let at = u32_at(dxil, 32 + 4 * i)?;
-            (dxil.get(at..at + 4)? == name)
-                .then(|| dxil.get(at + 8..at + 8 + u32_at(dxil, at + 4)?))
-                .flatten()
-        })
-    };
-    let elements = |name: &[u8; 4]| -> Option<Vec<(usize, u32)>> {
-        let Some(data) = part(name) else {
-            return Some(Vec::new());
-        };
-        (0..u32_at(data, 0)?)
-            .map(|i| {
-                let at = 8 + 32 * i;
-                let mask = *data.get(at + 24)?;
-                Some((u32_at(data, at + 12)?, mask.count_ones()))
-            })
-            .collect()
-    };
-    const POSITION: usize = 1;
-    const DISTANCES: [usize; 2] = [2, 3];
-    let layout = |sizes: &mut dyn Iterator<Item = u32>| {
-        sizes
-            .filter(|&size| size > 0)
-            .fold(0, |end: u32, size| end.next_multiple_of(size) + size)
-    };
-    let vertex = elements(b"OSG1")?;
-    let distances = vertex
-        .iter()
-        .filter(|(kind, _)| DISTANCES.contains(kind))
-        .map(|&(_, n)| n)
-        .sum::<u32>();
-    let vertex_bytes = layout(
-        &mut std::iter::repeat_n(4, distances as usize)
-            .chain([16])
-            .chain(vertex.iter().filter(|e| e.0 != POSITION).map(|e| 4 * e.1)),
-    );
-    let primitive_bytes = layout(&mut elements(b"PSG1")?.iter().map(|e| 4 * e.1));
-    let info = part(b"PSV0")?.get(4..)?;
-    let maximum = |at: usize| {
-        Some(u32::from(u16::from_le_bytes(
-            info.get(at..at + 2)?.try_into().ok()?,
-        )))
-    };
-    Some(maximum(12)? * vertex_bytes + maximum(14)? * primitive_bytes)
 }
 
 #[cfg(test)]

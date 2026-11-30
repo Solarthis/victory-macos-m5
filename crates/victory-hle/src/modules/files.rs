@@ -525,7 +525,8 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // fail there instead of faulting into its handler; Grand Theft Auto VI's
 // synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
 // destinations and retry a failed `ReadFile` forever. So the destination
-// is opened first.
+// is opened first, and kept open until the read is done (an overlapped one
+// too). `fread` has no such retry and reads beside instead (see there).
 
 pub extern "system" fn ReadFile(
     file: *mut c_void,
@@ -565,12 +566,47 @@ pub extern "system" fn ReadFile(
     done
 }
 
-/// The host CRT reads large requests straight into the caller's buffer.
+/// The host CRT reads large requests straight into the caller's buffer
+/// through the kernel, whose write fails on a guarded block instead of
+/// faulting into the guard. So the bytes are read beside, a chunk at a time
+/// (a caller may ask for far more than the file holds), and copied in from
+/// user mode (`super::beside`, JoshuuDev's victory-amd 10ea38e), the stream
+/// locked across the chunks as the CRT's own `fread` locks it. Returns the
+/// items read, as the CRT does; the bytes of a partial last item are copied
+/// too, as the CRT leaves them.
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
-    let _writing = victory_gpu::kernel_will_write(buffer as usize, size.saturating_mul(count));
-    host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
-        buffer, size, count, stream,
-    )
+    type Read = extern "C" fn(*mut u8, usize, usize, File) -> usize;
+    let crt = host!("ucrtbase.dll", "fread": Read);
+    let total = match size.checked_mul(count) {
+        // The CRT's own checks and answer (EINVAL, an overflow, nothing to
+        // read): it writes nothing.
+        Some(total) if total > 0 && !buffer.is_null() && !stream.is_null() => total,
+        _ => return crt(buffer, size, count, stream),
+    };
+    if !super::beside::on() {
+        // In place, its blocks held open.
+        let _writing = victory_gpu::kernel_will_write(buffer as usize, total);
+        return crt(buffer, size, count, stream);
+    }
+    let read = host!("ucrtbase.dll", "_fread_nolock": Read);
+    let lock = host!("ucrtbase.dll", "_lock_file": extern "C" fn(File));
+    let unlock = host!("ucrtbase.dll", "_unlock_file": extern "C" fn(File));
+    let mut beside = vec![0u8; total.min(super::beside::CHUNK)];
+    lock(stream);
+    let mut done = 0;
+    while done < total {
+        let want = (total - done).min(super::beside::CHUNK);
+        let n = read(beside.as_mut_ptr(), 1, want, stream).min(want);
+        // SAFETY: the caller's buffer holds `size * count` bytes, and
+        // `done + n` is at most that.
+        unsafe { super::beside::copy_in(buffer as usize + done, &beside[..n]) };
+        done += n;
+        if n < want {
+            break;
+        }
+    }
+    unlock(stream);
+    done / size
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
@@ -783,6 +819,77 @@ mod tests {
             0
         );
         assert_eq!((&out, n), (b"0123456789", 10));
+    }
+
+    #[test]
+    fn fread_reads_beside_in_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        // Over two chunks, and not a whole number of 3-byte items.
+        let bytes: Vec<u8> = (0..(5 << 19) + 1).map(|i| (i * 7 + i / 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let fclose = host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32);
+        let open = || {
+            let f = _wfopen(w(&path.to_string_lossy()).as_ptr(), w("rb").as_ptr());
+            assert!(!f.is_null());
+            f
+        };
+
+        // Asked for far more than the file holds: the whole file, in items.
+        let f = open();
+        let mut out = vec![0xaau8; bytes.len() + 64];
+        let items = fread(out.as_mut_ptr(), 3, out.len() / 3, f);
+        assert_eq!(items, bytes.len() / 3);
+        assert_eq!(&out[..bytes.len()], &bytes[..], "the partial last item's bytes too");
+        assert!(out[bytes.len()..].iter().all(|&b| b == 0xaa), "nothing past what was read");
+        fclose(f);
+
+        // Exact reads continue where the last one stopped.
+        let f = open();
+        let mut a = vec![0u8; 1000];
+        let mut b = vec![0u8; (1 << 20) + 5];
+        assert_eq!(fread(a.as_mut_ptr(), 1000, 1, f), 1);
+        assert_eq!(fread(b.as_mut_ptr(), 1, b.len(), f), b.len());
+        assert_eq!(a, bytes[..1000]);
+        assert_eq!(b, bytes[1000..1000 + b.len()]);
+        // Nothing to read: the CRT's answer, and the stream stays where it was.
+        assert_eq!(fread(a.as_mut_ptr(), 0, 5, f), 0);
+        assert_eq!(fread(a.as_mut_ptr(), 1, 8, f), 8);
+        assert_eq!(a[..8], bytes[1000 + b.len()..1008 + b.len()]);
+        fclose(f);
+    }
+
+    /// Two threads reading one stream: each read takes one stretch of the
+    /// file, its chunks never interleaved with the other's, as one `fread`
+    /// of the CRT holds the stream.
+    #[test]
+    fn fread_beside_holds_the_stream_across_its_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let half = 3 << 20;
+        let bytes: Vec<u8> = (0..2 * half).map(|i| (i / 4096) as u8 ^ (i as u8)).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let f = _wfopen(w(&path.to_string_lossy()).as_ptr(), w("rb").as_ptr());
+        assert!(!f.is_null());
+        let stream = f as usize;
+        let reads: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let readers: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(move || {
+                        let mut out = vec![0u8; half];
+                        assert_eq!(fread(out.as_mut_ptr(), 1, half, stream as File), half);
+                        out
+                    })
+                })
+                .collect();
+            readers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let (low, high) = (&bytes[..half], &bytes[half..]);
+        assert!(
+            reads[0] == low && reads[1] == high || reads[0] == high && reads[1] == low,
+            "each read is one stretch of the file"
+        );
+        host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32)(f);
     }
 
     /// An overlapped read of a file opened for overlapped I/O: the data

@@ -187,6 +187,11 @@ pub fn run(
     if wave32 {
         println!("waves        of 32 lanes at most (wave64 programs in halves)");
     }
+    if victory_gpu::shader_cache::descriptor_as_data() {
+        println!(
+            "descriptors  dwords a program only reads as numbers come from their source (VICTORY_DESCRIPTOR_AS_DATA=1)"
+        );
+    }
     let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
         .unwrap_or_default()
         .split(',')
@@ -581,6 +586,7 @@ fn translate(
                     let marks = emit::Options {
                         view_marks: true,
                         host_wave32: checks.wave32,
+                        descriptor_as_data: victory_gpu::shader_cache::descriptor_as_data(),
                         ..Default::default()
                     };
                     match emit::emit_with(&container, &p, &program, &s, &i, &r, marks) {

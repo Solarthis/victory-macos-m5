@@ -273,8 +273,22 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
     TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// The first thread the filter ran on. The title's filter writes a minidump,
+/// which takes seconds, and several threads can hit one assert at once: any
+/// other that went on meanwhile would end the process and leave the dump
+/// empty.
+static FIRST_CRASH: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+
+/// How long a later crashing thread waits for the first one to end the
+/// process.
+const CRASH_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     host::report_unhandled(info);
+    let me = std::thread::current().id();
+    if *FIRST_CRASH.get_or_init(|| me) != me {
+        std::thread::sleep(CRASH_WAIT);
+    }
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {

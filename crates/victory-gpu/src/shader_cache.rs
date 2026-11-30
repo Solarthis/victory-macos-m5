@@ -15,12 +15,13 @@
 //! The entry is our own encoding of [`HostShader`]; this file's text is part
 //! of the key, so changing the encoding invalidates every entry.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, StaticSampler, UserData, Wave32};
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -65,8 +66,35 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit, host_wave32())
+        let built = key(victory_shader::SOURCE_HASH, ENCODING, limit, host_wave32());
+        keyed_on(built, victory_shader::emit::early_depth(), victory_shader::emit::guard_sink())
     })
+}
+
+/// The key `built` with the switches keyed only while they are on, so that
+/// the translations cached without them are still served without them:
+/// whether pixel programs keep the console's early depth test
+/// (`VICTORY_EARLY_DEPTH=1`), and whether runs of guarded writes keep one
+/// select (`VICTORY_GUARD_SINK=1`).
+fn keyed_on(built: [u8; 32], early_depth: bool, guard_sink: bool) -> [u8; 32] {
+    let mut built = built;
+    if early_depth {
+        tracing::info!(
+            "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
+        );
+        let mut h = blake3::Hasher::new();
+        h.update(&built);
+        h.update(b"VICTORY_EARLY_DEPTH=1");
+        built = *h.finalize().as_bytes();
+    }
+    if guard_sink {
+        tracing::info!("VICTORY_GUARD_SINK=1: runs of guarded writes keep one select");
+        let mut h = blake3::Hasher::new();
+        h.update(&built);
+        h.update(b"VICTORY_GUARD_SINK=1");
+        built = *h.finalize().as_bytes();
+    }
+    built
 }
 
 /// Whether translations are for a host of 32-lane waves: the host GPU's
@@ -155,6 +183,26 @@ fn narrow_waves() -> bool {
     })
 }
 
+/// From ScarlettMac 4921b7e6: whether a descriptor's dwords a program only
+/// reads as numbers come from the descriptor's source instead of stopping
+/// the program (`victory_shader::emit::Options::descriptor_as_data`; the
+/// host then fills a buffer's record count into the view addresses,
+/// `descriptor::host`): only with `VICTORY_DESCRIPTOR_AS_DATA=1`, off by
+/// default.
+pub fn descriptor_as_data() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_DESCRIPTOR_AS_DATA");
+        if on {
+            tracing::info!(
+                "VICTORY_DESCRIPTOR_AS_DATA=1: a program reading a descriptor's dwords as numbers \
+                 is translated where the descriptor's source answers them"
+            );
+        }
+        on
+    })
+}
+
 /// Whether this runs under Wine (on a Mac: D3DMetal's D3D12).
 #[cfg(windows)]
 pub(crate) fn under_wine() -> bool {
@@ -174,24 +222,111 @@ pub(crate) fn under_wine() -> bool {
     false
 }
 
+/// Whether every ray misses (`VICTORY_RT_MISS=1`; off unless asked): the
+/// translations' intersection tests hit nothing
+/// ([`Options::rt_miss`](victory_shader::emit::Options)) and the passes
+/// that only serve rays are left out (`crate::pipeline`). Its picture:
+/// ray-traced shadows come out lit and reflections reach the sky.
+pub(crate) fn rt_miss() -> bool {
+    static MISS: OnceLock<bool> = OnceLock::new();
+    *MISS.get_or_init(|| crate::switch::on("VICTORY_RT_MISS"))
+}
+
 /// [`build`] for translations with host workarounds (atomic locks, their
-/// rounds and umax reduction, bias as gradients, narrow waves): their own
-/// cache entries, one per combination.
+/// rounds and umax reduction, bias as gradients, narrow waves) or other
+/// forms (missing rays, lockstep, the wave32 ladder), optional lighting
+/// switches and the translator's own switches ([`mask_join_fix`] and
+/// [`f64_int_lower`], on unless set to `0`): their own cache entries, one per
+/// combination.
+///
+/// [`mask_join_fix`]: victory_shader::emit::mask_join_fix
+/// [`f64_int_lower`]: victory_shader::emit::f64_int_lower
 pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'static [u8; 32] {
+    build_with(
+        options,
+        victory_shader::emit::mask_join_fix(),
+        victory_shader::emit::f64_int_lower(),
+    )
+}
+
+/// [`translation_build`] with the translator's own switches as given.
+fn build_with(
+    options: victory_shader::emit::Options,
+    mask_join_fix: bool,
+    f64_int_lower: bool,
+) -> &'static [u8; 32] {
+    // Every field by name: a field added to `Options` must be keyed here.
+    let victory_shader::emit::Options {
+        // Always on at run time ([`runtime_options`]).
+        view_marks: _,
+        // In [`build`].
+        host_wave32: _,
+        atomic_locks: _,
+        atomic_lock_rounds: _,
+        atomic_umax: _,
+        bias_as_gradients: _,
+        narrow_waves: _,
+        rt_miss: _,
+        lockstep: _,
+        wave32: _,
+        uav_size_level0: _,
+        halves_walk: _,
+        halves_local: _,
+        halves_shared_lds: _,
+        descriptor_as_data: _,
+    } = options;
+    let mask_join_off = !mask_join_fix;
+    let f64_lower_off = !f64_int_lower;
     let locks = options.atomic_locks;
     let bias = options.bias_as_gradients;
     let narrow = options.narrow_waves;
     let rounds = locks && options.atomic_lock_rounds;
     let umax = rounds && options.atomic_umax;
-    if !locks && !bias && !narrow {
+    let miss = options.rt_miss;
+    let lockstep = options.lockstep;
+    let ladder = match options.wave32 {
+        Wave32::Off => 0,
+        Wave32::Exact => 1,
+        Wave32::All => 2,
+    };
+    let uav_level0 = options.uav_size_level0;
+    let halves_walk = options.halves_walk;
+    let halves_local = options.halves_local;
+    let halves_shared_lds = options.halves_shared_lds;
+    let descriptor_as_data = options.descriptor_as_data;
+    if !locks
+        && !bias
+        && !narrow
+        && !miss
+        && !lockstep
+        && !uav_level0
+        && !halves_walk
+        && !halves_local
+        && !halves_shared_lds
+        && !descriptor_as_data
+        && !mask_join_off
+        && !f64_lower_off
+        && ladder == 0
+    {
         return build();
     }
-    static BUILDS: [OnceLock<[u8; 32]>; 32] = [const { OnceLock::new() }; 32];
+    // One slot for every value of the index below (16 bits).
+    static BUILDS: [OnceLock<[u8; 32]>; 1 << 16] = [const { OnceLock::new() }; 1 << 16];
     let n = usize::from(locks)
         | usize::from(bias) << 1
         | usize::from(narrow) << 2
         | usize::from(rounds) << 3
-        | usize::from(umax) << 4;
+        | usize::from(umax) << 4
+        | usize::from(miss) << 5
+        | usize::from(lockstep) << 6
+        | ladder << 7
+        | usize::from(uav_level0) << 9
+        | usize::from(halves_walk) << 10
+        | usize::from(halves_local) << 11
+        | usize::from(halves_shared_lds) << 12
+        | usize::from(mask_join_off) << 13
+        | usize::from(f64_lower_off) << 14
+        | usize::from(descriptor_as_data) << 15;
     BUILDS[n].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         h.update(build());
@@ -209,6 +344,44 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         }
         if narrow {
             h.update(b"narrow waves");
+        }
+        if miss {
+            h.update(b"rays miss");
+        }
+        if lockstep {
+            h.update(b"lockstep");
+        }
+        match options.wave32 {
+            Wave32::Off => {}
+            Wave32::Exact => {
+                h.update(b"wave32 exact");
+            }
+            Wave32::All => {
+                h.update(b"wave32");
+            }
+        }
+        if uav_level0 {
+            h.update(b"uav size level 0");
+        }
+        if halves_walk {
+            h.update(b"halves walk");
+        }
+        if halves_local {
+            h.update(b"halves local");
+        }
+        if halves_shared_lds {
+            h.update(b"halves shared lds");
+        }
+        if mask_join_off {
+            h.update(b"mask join fix off");
+        }
+        if f64_lower_off {
+            h.update(b"f64 int lower off");
+        }
+        // Descriptor dwords read as data (`VICTORY_DESCRIPTOR_AS_DATA=1`):
+        // a program it translates is refused without it.
+        if descriptor_as_data {
+            h.update(b"descriptor as data");
         }
         *h.finalize().as_bytes()
     })
@@ -228,15 +401,171 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         bias_as_gradients: bias_as_gradients(),
         host_wave32: host_wave32(),
         narrow_waves: narrow_waves(),
+        rt_miss: rt_miss(),
+        // Per container ([`host_shader`]).
+        lockstep: false,
+        wave32: Wave32::Off,
+        uav_size_level0: crate::mac_switches::uav_size_level0(),
+        halves_walk: crate::mac_switches::halves_walk(),
+        halves_local: crate::mac_switches::halves_local(),
+        halves_shared_lds: crate::mac_switches::halves_shared_lds(),
+        descriptor_as_data: descriptor_as_data(),
     }
+}
+
+/// Which programs refused in 32-lane halves may be translated in lockstep
+/// (`emit::Options::lockstep`).
+#[derive(Debug, PartialEq, Eq)]
+enum Lockstep {
+    No,
+    All,
+    /// These containers, by the first 16 hex digits of their BLAKE3.
+    These(HashSet<String>),
+}
+
+impl Lockstep {
+    /// `VICTORY_LOCKSTEP`: `0`, none; unset, `all` or `1`, all (the verified
+    /// list's 20 shaders restored flat silhouettes for characters and left
+    /// 56 more compute programs untranslated - verify3, 2026-11-27); else a
+    /// file listing the containers whose lockstep translations were checked,
+    /// a hash a line (the shader hash the logs show), `#` starting a comment.
+    fn from_setting(setting: Option<&str>) -> Self {
+        match setting {
+            None | Some("" | "1" | "all") => Self::All,
+            Some("0") => Self::No,
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(list) => Self::listed(&list),
+                Err(error) => {
+                    tracing::warn!(path, %error, "VICTORY_LOCKSTEP: list not read");
+                    Self::No
+                }
+            },
+        }
+    }
+
+    fn listed(list: &str) -> Self {
+        Self::These(hashes(list))
+    }
+
+    fn allows(&self, container: &[u8]) -> bool {
+        match self {
+            Self::No => false,
+            Self::All => true,
+            Self::These(hashes) => hashes.contains(&short_hash(container)),
+        }
+    }
+}
+
+/// The containers a list names: the first word of each line, `#` starting
+/// a comment.
+fn hashes(list: &str) -> HashSet<String> {
+    list.lines()
+        .filter_map(|l| l.split('#').next()?.split_whitespace().next())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// The shader hash the logs show: the first 16 hex digits of the
+/// container's BLAKE3.
+fn short_hash(container: &[u8]) -> String {
+    blake3::hash(container).to_hex().as_str()[..16].to_owned()
+}
+
+/// Which programs refused in 32-lane halves the ladder of other forms may
+/// translate (`emit::Options::wave32`), and how far up it.
+#[derive(Debug, PartialEq, Eq)]
+enum Ladder {
+    No,
+    /// Every container, up to the rungs that keep the console's results.
+    Exact,
+    All,
+    /// These containers, every rung.
+    These(HashSet<String>),
+}
+
+impl Ladder {
+    /// `VICTORY_WAVE32`: unset or `0`, none; `exact`, the exact rungs for
+    /// all; `all` (or `1`), every rung for all; else a file listing the
+    /// containers to take up it, as `VICTORY_LOCKSTEP`'s lists.
+    fn from_setting(setting: Option<&str>) -> Self {
+        match setting {
+            None | Some("" | "0") => Self::No,
+            Some("exact") => Self::Exact,
+            Some("1" | "all") => Self::All,
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(list) => Self::These(hashes(&list)),
+                Err(error) => {
+                    tracing::warn!(path, %error, "VICTORY_WAVE32: list not read");
+                    Self::No
+                }
+            },
+        }
+    }
+
+    fn mode(&self, container: &[u8]) -> Wave32 {
+        match self {
+            Self::No => Wave32::Off,
+            Self::Exact => Wave32::Exact,
+            Self::All => Wave32::All,
+            Self::These(hashes) if hashes.contains(&short_hash(container)) => Wave32::All,
+            Self::These(_) => Wave32::Off,
+        }
+    }
+}
+
+/// [`Ladder`] as the environment sets it. Where it is set at all, lockstep
+/// is off for every program: the two are compared, never mixed.
+fn ladder() -> &'static Ladder {
+    static SETTING: OnceLock<Ladder> = OnceLock::new();
+    SETTING.get_or_init(|| {
+        let setting = Ladder::from_setting(std::env::var("VICTORY_WAVE32").ok().as_deref());
+        if setting != Ladder::No {
+            tracing::info!(
+                "VICTORY_WAVE32: wave64 programs the 32-lane halves refuse take the ladder"
+            );
+            if std::env::var("VICTORY_LOCKSTEP").is_ok_and(|v| !matches!(v.as_str(), "" | "0")) {
+                tracing::warn!("VICTORY_LOCKSTEP ignored: VICTORY_WAVE32 is set");
+            }
+        }
+        setting
+    })
+}
+
+/// The options `container` is translated with: [`runtime_options`], and the
+/// ladder or lockstep where the settings take it there.
+fn container_options(container: &[u8], ladder: &Ladder) -> victory_shader::emit::Options {
+    let mut options = runtime_options();
+    if options.host_wave32 {
+        options.wave32 = ladder.mode(container);
+        options.lockstep = *ladder == Ladder::No && lockstep_allows(container);
+    }
+    options
+}
+
+fn lockstep_allows(container: &[u8]) -> bool {
+    static SETTING: OnceLock<Lockstep> = OnceLock::new();
+    SETTING
+        .get_or_init(|| Lockstep::from_setting(std::env::var("VICTORY_LOCKSTEP").ok().as_deref()))
+        .allows(container)
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
-    let options = runtime_options();
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    let mut options = container_options(container, ladder());
+    options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
+    let translate = |c: &[u8]| {
+        let (made, rung) = victory_shader::emit::translate_with_rung(c, options);
+        if let Some(rung) = rung {
+            tracing::info!(
+                shader = short_hash(c),
+                %rung,
+                exact = rung.exact(),
+                "wave32: translated"
+            );
+        }
+        made.map_err(|e| e.to_string())
+    };
     let build = translation_build(options);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
@@ -545,6 +874,24 @@ mod tests {
         assert!(!rounds_on(false, Some("1")), "nor when asked for");
     }
 
+    /// `VICTORY_DESCRIPTOR_AS_DATA` changes the translation, so the cache
+    /// keys on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_descriptor_as_data() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { descriptor_as_data: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        let walk = victory_shader::emit::Options { halves_walk: true, ..off };
+        assert_ne!(
+            translation_build(walk),
+            translation_build(victory_shader::emit::Options { descriptor_as_data: true, ..walk })
+        );
+        assert_eq!(
+            translation_build(off),
+            translation_build(victory_shader::emit::Options { descriptor_as_data: false, ..off })
+        );
+    }
+
     fn shader() -> HostShader {
         HostShader {
             stage: HwStage::Ps,
@@ -701,5 +1048,164 @@ mod tests {
         let refusal = Err("GFX10 code at 0x10: x is not supported".to_owned());
         assert_eq!(decode(&encode(&refusal)), Some(refusal));
         assert_eq!(decode(&[b"VSHE".as_slice(), &[0xff]].concat()), None);
+    }
+
+    /// The switches keyed only while on: off, the key is the build's own
+    /// (translations cached before them are still served); each on gives
+    /// its own key, and the early-depth key is what it was.
+    #[test]
+    fn switches_keyed_while_on_leave_the_key_alone_when_off() {
+        let built = [7u8; 32];
+        assert_eq!(keyed_on(built, false, false), built);
+        let early = keyed_on(built, true, false);
+        let mut h = blake3::Hasher::new();
+        h.update(&built);
+        h.update(b"VICTORY_EARLY_DEPTH=1");
+        assert_eq!(early, *h.finalize().as_bytes());
+        let sink = keyed_on(built, false, true);
+        let both = keyed_on(built, true, true);
+        assert!(sink != built && both != early && both != sink && sink != early);
+    }
+
+    /// Each switch that changes a translation changes its key, from every
+    /// other switch on (the highest index) and, for those that stand alone,
+    /// from every switch off.
+    #[test]
+    fn each_translation_switch_changes_the_key() {
+        use victory_shader::emit::Options;
+
+        type Flip = fn(&mut Options);
+        let alone: [(&str, Flip); 10] = [
+            ("atomic_locks", |o| o.atomic_locks ^= true),
+            ("bias_as_gradients", |o| o.bias_as_gradients ^= true),
+            ("narrow_waves", |o| o.narrow_waves ^= true),
+            ("rt_miss", |o| o.rt_miss ^= true),
+            ("lockstep", |o| o.lockstep ^= true),
+            ("uav_size_level0", |o| o.uav_size_level0 ^= true),
+            ("halves_walk", |o| o.halves_walk ^= true),
+            ("halves_local", |o| o.halves_local ^= true),
+            ("halves_shared_lds", |o| o.halves_shared_lds ^= true),
+            ("descriptor_as_data", |o| o.descriptor_as_data ^= true),
+        ];
+        // These count only with the locks (and the umax with the rounds).
+        let dependent: [(&str, Flip); 2] = [
+            ("atomic_lock_rounds", |o| o.atomic_lock_rounds ^= true),
+            ("atomic_umax", |o| o.atomic_umax ^= true),
+        ];
+        let off = Options {
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            rt_miss: false,
+            lockstep: false,
+            wave32: Wave32::Off,
+            uav_size_level0: false,
+            halves_walk: false,
+            halves_local: false,
+            halves_shared_lds: false,
+            // `VICTORY_DESCRIPTOR_AS_DATA=1` in the suite's environment is
+            // in `runtime_options`: off here, as every other switch.
+            descriptor_as_data: false,
+            ..runtime_options()
+        };
+        let mut on = Options {
+            wave32: Wave32::All,
+            ..off
+        };
+        for (_, flip) in alone.iter().chain(&dependent) {
+            flip(&mut on);
+        }
+        // The translator's switches both on is the default: no mark.
+        assert_eq!(build_with(off, true, true), build());
+        // `from`: the options and the two translator switches.
+        for (from, mask_join, f64_lower) in [(off, true, true), (on, true, true), (on, false, false)]
+        {
+            let key = build_with(from, mask_join, f64_lower);
+            assert_ne!(
+                key,
+                build_with(from, !mask_join, f64_lower),
+                "VICTORY_MASK_JOIN_FIX from {from:?}"
+            );
+            assert_ne!(
+                key,
+                build_with(from, mask_join, !f64_lower),
+                "VICTORY_F64_INT_LOWER from {from:?}"
+            );
+            let dependents = if from.atomic_locks { &dependent[..] } else { &[] };
+            for (name, flip) in alone.iter().chain(dependents) {
+                let mut flipped = from;
+                flip(&mut flipped);
+                assert_ne!(
+                    key,
+                    build_with(flipped, mask_join, f64_lower),
+                    "{name} from {from:?}"
+                );
+            }
+            for wave32 in [Wave32::Off, Wave32::Exact, Wave32::All] {
+                if wave32 != from.wave32 {
+                    let flipped = Options { wave32, ..from };
+                    assert_ne!(
+                        key,
+                        build_with(flipped, mask_join, f64_lower),
+                        "{wave32:?} from {from:?}"
+                    );
+                }
+            }
+        }
+        // One switch off is not the other off.
+        assert_ne!(build_with(off, false, true), build_with(off, true, false));
+    }
+
+    #[test]
+    fn only_listed_programs_translate_in_lockstep() {
+        let listed = b"a listed container".as_slice();
+        let hash = blake3::hash(listed).to_hex().as_str()[..16].to_ascii_uppercase();
+        let list = Lockstep::listed(&format!("# checked\n{hash}  # one\n\n"));
+        assert!(list.allows(listed));
+        assert!(!list.allows(b"another"));
+        assert!(Lockstep::from_setting(Some("all")).allows(b"another"));
+        assert!(Lockstep::from_setting(Some("1")).allows(listed));
+        for none in [Some("0"), Some("/no/such/list")] {
+            assert!(!Lockstep::from_setting(none).allows(listed), "{none:?}");
+        }
+        assert!(Lockstep::from_setting(None).allows(listed), "unset is all");
+        assert!(Lockstep::from_setting(Some("")).allows(listed), "empty is unset");
+        let build = |lockstep| {
+            translation_build(victory_shader::emit::Options {
+                lockstep,
+                ..runtime_options()
+            })
+        };
+        assert_ne!(build(true), build(false));
+    }
+
+    #[test]
+    fn the_ladder_takes_what_its_setting_names() {
+        let listed = b"a listed container".as_slice();
+        let hash = blake3::hash(listed).to_hex().as_str()[..16].to_ascii_uppercase();
+        let list = Ladder::These(hashes(&format!("# checked\n{hash}  # one\n\n")));
+        assert_eq!(list.mode(listed), Wave32::All);
+        assert_eq!(list.mode(b"another"), Wave32::Off);
+        assert_eq!(Ladder::from_setting(Some("exact")).mode(listed), Wave32::Exact);
+        assert_eq!(Ladder::from_setting(Some("all")).mode(listed), Wave32::All);
+        assert_eq!(Ladder::from_setting(Some("1")).mode(listed), Wave32::All);
+        assert!(Lockstep::from_setting(Some("1")).allows(listed));
+        for none in [Some(""), Some("0"), Some("/no/such/list")] {
+            assert_eq!(Ladder::from_setting(none), Ladder::No, "{none:?}");
+        }
+        // Set at all, no program takes lockstep.
+        for ladder in [list, Ladder::Exact, Ladder::All] {
+            assert!(!container_options(listed, &ladder).lockstep);
+        }
+        let build = |wave32| {
+            translation_build(victory_shader::emit::Options {
+                wave32,
+                ..runtime_options()
+            })
+        };
+        assert_ne!(build(Wave32::Exact), build(Wave32::Off));
+        assert_ne!(build(Wave32::All), build(Wave32::Exact));
     }
 }

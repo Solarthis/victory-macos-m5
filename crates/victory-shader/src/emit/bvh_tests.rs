@@ -517,6 +517,12 @@ fn program(wide: bool) -> Vec<u32> {
 }
 
 fn build(wide: bool, memory: bool) -> HostShader {
+    build_with(wide, memory, false).0
+}
+
+/// [`build`] with every ray missing if `rt_miss`, and the raw buffer loads
+/// the module makes.
+fn build_with(wide: bool, memory: bool, rt_miss: bool) -> (HostShader, usize) {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
@@ -598,9 +604,12 @@ fn build(wide: bool, memory: bool) -> HostShader {
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss,
         view_marks: false,
+        mac: Default::default(),
     })
     .expect("lower");
+    let loads = lowered.raw_loads[0].len();
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -624,7 +633,7 @@ fn build(wide: bool, memory: bool) -> HostShader {
     } else {
         eprintln!("no dxil.dll; validation skipped");
     }
-    shader
+    (shader, loads)
 }
 
 const LANES: usize = 256;
@@ -719,7 +728,19 @@ fn case(rng: &mut Rng) -> (Vec<u32>, u32, Ray) {
 }
 
 fn run_cases(wide: bool, batches: usize, memory: bool) {
-    let shader = build(wide, memory);
+    run(wide, batches, memory, false);
+}
+
+/// What a missed ray answers for a node of type `ty`.
+fn miss(ty: u32) -> [u32; 4] {
+    match ty & 7 {
+        0..=3 => [f32::INFINITY.to_bits(), 1.0f32.to_bits(), 0, 0],
+        _ => [INVALID; 4],
+    }
+}
+
+fn run(wide: bool, batches: usize, memory: bool, rt_miss: bool) {
+    let shader = build_with(wide, memory, rt_miss).0;
     // A program with the BVH instruction reads its root SRV as title
     // memory too.
     assert!(shader.memory);
@@ -791,7 +812,7 @@ fn run_cases(wide: bool, batches: usize, memory: bool) {
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
             for (n, (w, ty, ray)) in cases.iter().enumerate() {
-                let want = intersect(w, *ty, ray);
+                let want = if rt_miss { miss(*ty) } else { intersect(w, *ty, ray) };
                 let got = &out[0][4 * n..4 * n + 4];
                 assert_eq!(got, want, "{label}: type {ty}, {ray:?}, node {w:08x?}");
                 match ty {
@@ -815,6 +836,32 @@ fn intersections_on_the_gpu_equal_the_reference() {
 #[test]
 fn intersections_with_64_bit_pointers_on_the_gpu_equal_the_reference() {
     run_cases(true, 8, false);
+}
+
+/// With every ray missing, each node type answers its miss, whatever the
+/// node holds, for the cases that hit without it.
+#[test]
+fn missed_rays_answer_each_nodes_miss() {
+    for memory in [false, true] {
+        run(false, 2, memory, true);
+        run(true, 2, memory, true);
+    }
+}
+
+/// A missed ray reads no node, and what it answers for a triangle is what
+/// the test itself answers for one it misses.
+#[test]
+fn a_missed_ray_reads_no_node() {
+    for wide in [false, true] {
+        let (_, traced) = build_with(wide, true, false);
+        let (shader, missed) = build_with(wide, true, true);
+        // The program's own three loads of the ray remain.
+        assert!(missed < traced && missed >= 3, "{missed} loads against {traced}");
+        assert!(shader.memory);
+    }
+    let behind = tri0([[1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 0.0, 1.0]]);
+    let away = Ray::new([2.0, 0.0, 0.0], [1.0, 0.0, 0.0], f32::INFINITY);
+    assert_eq!(triangle(&behind, 0, &away), miss(0));
 }
 
 /// The title address of the rays and nodes in the title-memory runs.

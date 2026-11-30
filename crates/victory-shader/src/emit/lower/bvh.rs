@@ -53,6 +53,8 @@ use crate::ir::{Inst, Reg};
 use crate::resource::Source;
 
 const INVALID: u32 = u32::MAX;
+/// The result of a triangle test that misses: `(+inf, 1, 0, 0)`.
+const TRIANGLE_MISS: [u32; 4] = [f32::INFINITY.to_bits(), 1.0f32.to_bits(), 0, 0];
 
 /// Where a site reads its nodes.
 enum Nodes {
@@ -109,6 +111,16 @@ impl Lower<'_> {
             l.i32_of(v)
         };
         let node = word(self, 0)?;
+        if self.x.rt_miss {
+            let Operand::Vector { reg: out, .. } = *data else {
+                return Err("a BVH intersection result");
+            };
+            let guard = self.guard(b, i)?;
+            for (k, x) in self.bvh_miss(node).into_iter().enumerate() {
+                self.write(inst, Reg::V(out + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         let node_hi = if wide { Some(word(self, 1)?) } else { None };
         let first = 1 + usize::from(wide);
         let mut f = [self.s.m.f32(0); 10];
@@ -195,6 +207,22 @@ impl Lower<'_> {
             self.write(inst, Reg::V(out + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// What the instruction answers for a ray that misses the node `node`
+    /// points to ([`Options::rt_miss`](super::super::Options)): the
+    /// triangle miss for a triangle (types 0-3), four absent children for
+    /// any other.
+    fn bvh_miss(&mut self, node: V) -> [V; 4] {
+        let c = self.cur;
+        let (four, zero) = (self.s.m.i32(4), self.s.m.i32(0));
+        let t4 = self.s.m.bin(c, Bin::And, node, four);
+        let is_tri = self.s.m.cmp(c, pred::EQ, t4, zero);
+        let none = self.s.m.i32(INVALID);
+        TRIANGLE_MISS.map(|x| {
+            let x = self.s.m.i32(x);
+            self.s.m.select(c, is_tri, x, none)
+        })
     }
 
     /// The four result dwords of `ray` against the node `node` points to.

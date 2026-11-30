@@ -16,23 +16,33 @@ never leaves mem_alloc's garbage there for free_memory_view to remove.
 Like Wine, this patch is under the LGPL 2.1 or later. Applied by
 tools/macos/build-crossover-wine.sh.
 
+The tree lookup is enabled only when the wineserver starts with VICTORY_VIEWTREE=1.
+
 diff --git a/server/file.h b/server/file.h
-index 99215b8..15aa296 100644
+index e1485e4..e417837 100644
 --- a/server/file.h
 +++ b/server/file.h
-@@ -180,6 +180,7 @@ extern struct file *get_view_file( const struct memory_view *view, unsigned int
+@@ -185,6 +185,7 @@ extern struct file *get_view_file( const struct memory_view *view, unsigned int
  extern const struct pe_image_info *get_view_image_info( const struct memory_view *view, client_ptr_t *base );
  extern int get_view_nt_name( const struct memory_view *view, struct unicode_str *name );
  extern void free_mapped_views( struct process *process );
 +extern void init_mapped_views( struct process *process );
  extern size_t get_page_size(void);
- extern struct mapping *create_fd_mapping( struct object *root, struct unicode_str name, struct fd *fd,
+ extern struct mapping *create_fd_mapping( struct object *root, const struct unicode_str *name, struct fd *fd,
                                            unsigned int attr, const struct security_descriptor *sd );
 diff --git a/server/mapping.c b/server/mapping.c
-index d1b0fc3..4233509 100644
+index cbe3677..20affab 100644
 --- a/server/mapping.c
 +++ b/server/mapping.c
-@@ -98,6 +98,8 @@ static struct list shared_map_list = LIST_INIT( shared_map_list );
+@@ -42,6 +42,7 @@
+ #include "process.h"
+ #include "request.h"
+ #include "security.h"
++#include "victory_viewtree.h"
+ 
+ /* list of memory ranges, used to store committed info */
+ struct ranges
+@@ -128,6 +129,8 @@ static struct list shared_map_list = LIST_INIT( shared_map_list );
  struct memory_view
  {
      struct list     entry;           /* entry in per-process view list */
@@ -41,8 +51,8 @@ index d1b0fc3..4233509 100644
      struct fd      *fd;              /* fd for mapped file */
      struct ranges  *committed;       /* list of committed ranges in this mapping */
      struct shared_map *shared;       /* temp file for shared PE mapping */
-@@ -384,13 +386,57 @@ static int create_temp_file( file_pos_t size )
-     return fd;
+@@ -412,13 +415,67 @@ static void unlink_temp_file( char *name )
+     if (temp_dir_fd != server_dir_fd) fchdir( server_dir_fd );
  }
  
 +/* The views of a process never overlap, so they are also kept in a tree by base address: the map and unmap
@@ -50,6 +60,7 @@ index d1b0fc3..4233509 100644
 + * the thousand made wineserver spend most of a core in these loops). A view whose base is already in the tree
 + * (cannot happen while views do not overlap) stays list-only and is found by a walk of the list. */
 +static int untracked_views;
++static int use_view_tree = -1;
 +
 +static int compare_view_base( const void *key, const struct wine_rb_entry *entry )
 +{
@@ -62,6 +73,7 @@ index d1b0fc3..4233509 100644
 +
 +void init_mapped_views( struct process *process )
 +{
++    if (use_view_tree == -1) use_view_tree = victory_viewtree_enabled();
 +    wine_rb_init( &process->views_tree, compare_view_base );
 +}
 +
@@ -87,10 +99,18 @@ index d1b0fc3..4233509 100644
  struct memory_view *find_mapped_view( struct process *process, client_ptr_t base )
  {
      struct memory_view *view;
-+    struct wine_rb_entry *entry = wine_rb_get( &process->views_tree, &base );
++    struct wine_rb_entry *entry;
  
 -    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
 -        if (view->base == base) return view;
++    if (!use_view_tree)
++    {
++        LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
++            if (view->base == base) return view;
++        set_error( STATUS_NOT_MAPPED_VIEW );
++        return NULL;
++    }
++    entry = wine_rb_get( &process->views_tree, &base );
 +    if (entry) return WINE_RB_ENTRY_VALUE( entry, struct memory_view, rb_entry );
 +
 +    if (untracked_views)
@@ -101,15 +121,20 @@ index d1b0fc3..4233509 100644
  
      set_error( STATUS_NOT_MAPPED_VIEW );
      return NULL;
-@@ -399,10 +445,15 @@ struct memory_view *find_mapped_view( struct process *process, client_ptr_t base
- /* find a memory view from any address inside it */
- static struct memory_view *find_mapped_addr( struct process *process, client_ptr_t addr )
+@@ -429,8 +486,21 @@ static struct memory_view *find_mapped_addr( struct process *process, client_ptr
  {
--    struct memory_view *view;
-+    struct memory_view *view = find_view_at_or_below( process, addr );
+     struct memory_view *view;
  
 -    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
 -        if (addr >= view->base && addr < view->base + view->size) return view;
++    if (!use_view_tree)
++    {
++        LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
++            if (addr >= view->base && addr < view->base + view->size) return view;
++        set_error( STATUS_NOT_MAPPED_VIEW );
++        return NULL;
++    }
++    view = find_view_at_or_below( process, addr );
 +    if (view && addr < view->base + view->size) return view;
 +
 +    if (untracked_views)
@@ -120,21 +145,31 @@ index d1b0fc3..4233509 100644
  
      set_error( STATUS_NOT_MAPPED_VIEW );
      return NULL;
-@@ -417,12 +468,19 @@ static int is_valid_view_addr( struct process *process, client_ptr_t addr, mem_s
-     if (addr & (process->page_size - 1)) return 0;
+@@ -445,12 +515,29 @@ static int is_valid_view_addr( struct process *process, client_ptr_t addr, mem_s
+     if (addr & host_page_mask) return 0;
      if (addr + size < addr) return 0;  /* overflow */
  
 -    /* check for overlapping view */
 -    LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
++    if (!use_view_tree)
+     {
+-        if (view->base + view->size <= addr) continue;
+-        if (view->base >= addr + size) continue;
+-        return 0;
++        LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
++        {
++            if (view->base + view->size <= addr) continue;
++            if (view->base >= addr + size) continue;
++            return 0;
++        }
++        return 1;
++    }
 +    /* check for overlapping view: the last view starting below the end of the range is the only candidate,
 +     * as the views before it end before it starts */
 +    if ((view = find_view_at_or_below( process, addr + size - 1 )) && view->base + view->size > addr) return 0;
 +
 +    if (untracked_views)
-     {
--        if (view->base + view->size <= addr) continue;
--        if (view->base >= addr + size) continue;
--        return 0;
++    {
 +        LIST_FOR_EACH_ENTRY( view, &process->views, struct memory_view, entry )
 +        {
 +            if (view->tree) continue;
@@ -145,13 +180,14 @@ index d1b0fc3..4233509 100644
      }
      return 1;
  }
-@@ -440,6 +498,13 @@ static int generate_dll_event( struct thread *thread, int code, struct memory_vi
+@@ -468,6 +555,14 @@ static int generate_dll_event( struct thread *thread, int code, struct memory_vi
      return 1;
  }
  
 +static void add_view_to_tree( struct process *process, struct memory_view *view )
 +{
 +    view->tree = NULL;
++    if (!use_view_tree) return;
 +    if (!wine_rb_put( &process->views_tree, &view->base, &view->rb_entry )) view->tree = &process->views_tree;
 +    else untracked_views++;
 +}
@@ -159,7 +195,7 @@ index d1b0fc3..4233509 100644
  /* add a view to the process list */
  /* return 1 if this is the main exe view */
  static int add_process_view( struct thread *thread, struct memory_view *view )
-@@ -462,10 +526,12 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
+@@ -490,10 +585,12 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
                  process->imagelen = name.len;
              process->image_info = view->image;
              list_add_head( &process->views, &view->entry );
@@ -172,20 +208,20 @@ index d1b0fc3..4233509 100644
      return 0;
  }
  
-@@ -474,6 +540,8 @@ static void free_memory_view( struct memory_view *view )
+@@ -502,6 +599,8 @@ static void free_memory_view( struct memory_view *view )
      if (view->fd) release_object( view->fd );
      if (view->committed) release_object( view->committed );
      if (view->shared) release_object( view->shared );
 +    if (view->tree) wine_rb_remove( view->tree, &view->rb_entry );
-+    else if (view->entry.next) untracked_views--;
++    else if (use_view_tree && view->entry.next) untracked_views--;
      list_remove( &view->entry );
      free( view );
  }
 diff --git a/server/process.c b/server/process.c
-index 510faf1..a3aa6e3 100644
+index edc57b1..36151b4 100644
 --- a/server/process.c
 +++ b/server/process.c
-@@ -648,6 +648,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+@@ -863,6 +863,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
      list_init( &process->asyncs );
      list_init( &process->classes );
      list_init( &process->views );
@@ -194,7 +230,7 @@ index 510faf1..a3aa6e3 100644
      process->end_time = 0;
  
 diff --git a/server/process.h b/server/process.h
-index dff766d..f907e56 100644
+index 7cfcc39..3433bbb 100644
 --- a/server/process.h
 +++ b/server/process.h
 @@ -22,6 +22,7 @@
@@ -205,7 +241,7 @@ index dff766d..f907e56 100644
  
  struct atom_table;
  struct handle_table;
-@@ -80,6 +81,7 @@ struct process
+@@ -79,6 +80,7 @@ struct process
      obj_handle_t         desktop;         /* handle to desktop to use for new threads */
      struct token        *token;           /* security token associated with this process */
      struct list          views;           /* list of memory views */
@@ -213,4 +249,19 @@ index dff766d..f907e56 100644
      client_ptr_t         peb;             /* PEB address in client address space */
      struct dir_cache    *dir_cache;       /* map of client-side directory cache */
      unsigned int         trace_data;      /* opaque data used by the process tracing mechanism */
-
+diff --git a/server/victory_viewtree.h b/server/victory_viewtree.h
+new file mode 100644
+index 0000000..fd00a62
+--- /dev/null
++++ b/server/victory_viewtree.h
+@@ -0,0 +1,10 @@
++/* Opt in per wineserver process; inherited from the launcher at startup. */
++#ifndef VICTORY_VIEWTREE_H
++#define VICTORY_VIEWTREE_H
++#include <stdlib.h>
++static inline int victory_viewtree_enabled(void)
++{
++    const char *value = getenv("VICTORY_VIEWTREE");
++    return value && value[0] == '1' && !value[1];
++}
++#endif

@@ -254,6 +254,14 @@ static STEP_OVER_POOLS: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// How often [`STEP_OVER_POOLS`] stepped over a trap.
 static POOL_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Turns [`STEP_OVER_POOLS`] on without `VICTORY_STEP_OVER`: the default
+/// under Rosetta, where frames take seconds and the title's building and
+/// instance-list pools fill while the opening's prestream is still running.
+/// Call before [`report_crashes`] or after it.
+pub fn step_over_full_pools() {
+    STEP_OVER_POOLS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether the bytes behind an `int3` are `xor r, r` of one register with
 /// itself (`31 /r` or `33 /r` with both fields the same, under any REX
 /// prefix that extends both or neither).
@@ -407,6 +415,34 @@ const FATAL: [i32; 6] = [
     EXCEPTION_BREAKPOINT,
 ];
 
+/// Instructions [`emulate_amd_only`] did instead of the CPU, by kind
+/// ([`trap_counts`]).
+static TRAPS: [std::sync::atomic::AtomicU64; TRAP_KINDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; TRAP_KINDS];
+
+/// The kinds [`TRAPS`] counts.
+const TRAP_KINDS: usize = 7;
+const TRAP_CLZERO: usize = 0;
+const TRAP_CLZERO_LOOP: usize = 1;
+const TRAP_CLWB: usize = 2;
+const TRAP_CLWB_LOOP: usize = 3;
+const TRAP_WAIT: usize = 4;
+const TRAP_RDPRU: usize = 5;
+const TRAP_SSE4A: usize = 6;
+
+fn count_trap(kind: usize) {
+    TRAPS[kind].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Instructions the title ran that this CPU lacks and the handler did
+/// instead, each one an exception, since the start: `clzero` single and
+/// whole loops, `clwb` single and whole loops, `monitorx`/`mwaitx`,
+/// `rdpru`, SSE4a (the per-draw cost profile reads them,
+/// `victory_gpu::drawcost`).
+pub fn trap_counts() -> [u64; TRAP_KINDS] {
+    std::array::from_fn(|k| TRAPS[k].load(Ordering::Relaxed))
+}
+
 /// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
 /// line at `rax` (see [`clzero`] for the loops around it);
@@ -427,9 +463,13 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         let code = context.Rip as *const u8;
         match code.cast::<[u8; 3]>().read_unaligned() {
             [0x0f, 0x01, 0xfc] => return clzero(context),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
+            [0x0f, 0x01, 0xfa] => count_trap(TRAP_WAIT),
+            [0x0f, 0x01, 0xfb] => {
+                count_trap(TRAP_WAIT);
+                std::thread::yield_now()
+            }
             [0x0f, 0x01, 0xfd] => {
+                count_trap(TRAP_RDPRU);
                 // Flags are left as they are: a Zen 3 changes none, for
                 // known counters or not (measured in user mode).
                 let known = context.Rcx as u32 <= 1;
@@ -449,6 +489,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                         clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
                 {
                     // A whole write-back loop in one exception (see `clwb_loop`).
+                    count_trap(TRAP_CLWB_LOOP);
                     let limit = *gpr(context, pass.limit);
                     *gpr(context, pass.base) = end;
                     let flags = cmp_flags(end, limit);
@@ -458,12 +499,14 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 }
                 if let Some(len) = clwb_len(&bytes[..n]) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
+                    count_trap(TRAP_CLWB);
                     context.Rip += len as u64;
                     return true;
                 }
                 let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
+                count_trap(TRAP_SSE4A);
                 context.Rip += len as u64;
                 return true;
             }
@@ -682,6 +725,7 @@ unsafe fn clzero(context: &mut CONTEXT) -> bool {
                 }
             }
             context.EFlags = context.EFlags & !CMP_FLAGS | cmp_flags(context.Rax, limit);
+            count_trap(TRAP_CLZERO_LOOP);
             context.Rip += 12;
             return true;
         }
@@ -712,11 +756,13 @@ unsafe fn clzero(context: &mut CONTEXT) -> bool {
             }
             context.EFlags =
                 context.EFlags & !CMP_FLAGS | cmp_flags(*gpr(context, a), limit);
+            count_trap(TRAP_CLZERO_LOOP);
             context.Rip += 8;
             return true;
         }
     }
     zero(context.Rax);
+    count_trap(TRAP_CLZERO);
     context.Rip += 3;
     true
 }
@@ -1713,6 +1759,45 @@ mod tests {
         };
         assert_ne!(high << 32 | low, 0);
         assert!(high >> 32 == 0 && low >> 32 == 0);
+    }
+
+    /// What one emulated instruction costs here (an exception through the
+    /// vectored handler, under Wine and Rosetta on the Mac): `clzero` alone,
+    /// a `clzero` loop of one pass (fused into one exception), `extrq`.
+    /// `tools/macos/test-wine.sh --release -p victory-loader --lib
+    /// trap_costs -- --ignored --nocapture` (`TRAP_COSTS_ROUNDS`).
+    #[test]
+    #[ignore = "a benchmark: run alone, in release"]
+    fn trap_costs() {
+        report_crashes();
+        let rounds: u32 = std::env::var("TRAP_COSTS_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+        #[repr(align(64))]
+        struct Lines([u8; 128]);
+        let mut mem = Lines([0xff; 128]);
+        let at = mem.0.as_mut_ptr();
+        let time = |what: &str, f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            for _ in 0..rounds {
+                f();
+            }
+            println!("trap_costs: {what}: {:.2} us", t.elapsed().as_secs_f64() * 1e6 / f64::from(rounds));
+        };
+        time("nothing (loop overhead)", &|| std::hint::black_box(()));
+        // SAFETY: clzero writes only the 64-byte line holding `at`, ours.
+        time("clzero", &|| unsafe { std::arch::asm!(".byte 0x0f, 0x01, 0xfc", in("rax") at) });
+        // clzero; add rax, 0x40; cmp rax, r10; jb: one pass (r10 one line on).
+        time("clzero loop, one exception", &|| {
+            // SAFETY: zeroes the first line of `mem`, ours.
+            unsafe {
+                std::arch::asm!(
+                    "2:", ".byte 0x0f, 0x01, 0xfc", "add rax, 0x40", "cmp rax, r10", "jb 2b",
+                    inout("rax") at => _, in("r10") at.wrapping_add(64))
+            }
+        });
+        // SAFETY: touches only the named registers.
+        time("extrq", &|| unsafe {
+            std::arch::asm!(".byte 0x66, 0x0f, 0x78, 0xc0, 0x08, 0x14", out("xmm0") _)
+        });
     }
 
     /// The flags a native `cmp a, b` leaves.

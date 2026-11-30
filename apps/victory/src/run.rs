@@ -165,6 +165,48 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
+    // Larger entity pools: the opening cutscene's prestream overruns the
+    // console's at the frame rates under Rosetta, where this is on by
+    // default (`VICTORY_POOL_SCALE=1` turns it off).
+    #[cfg(windows)]
+    if execute {
+        use victory_loader::pools;
+        let asked = std::env::var("VICTORY_POOL_SCALE").ok();
+        let default = victory_gpu::rosetta().then_some(2);
+        if let Some(factor) = pools::factor(asked.as_deref(), default) {
+            let size = image.info().size_of_image as usize;
+            match pools::grow(image.base() as u64, size, factor) {
+                Ok(()) => println!(
+                    "entity pools   {factor} times the console's, pool arena {} MiB larger",
+                    pools::ARENA_EXTRA >> 20
+                ),
+                Err(why) => println!("entity pools   left as they are: {why}"),
+            }
+        }
+    }
+    // The frame rate (`VICTORY_FRAME_INTERVAL_MS`, off without it): our frame
+    // clock ticks at that interval (`victory_gpu::frame`), and the title is
+    // given the matching rate in place of its setting's 30
+    // (`VICTORY_TITLE_FPS` overrides it; `off` leaves the title alone).
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
+        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+        let asked = std::env::var("VICTORY_TITLE_FPS").ok();
+        match title_rate(ms, asked.as_deref()) {
+            Some(rate) => {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                let patched = done.iter().filter(|d| **d == Patched::Done).count();
+                println!(
+                    "frame rate     our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                    SITES.len(),
+                    title_interval_us(rate, false)
+                );
+            }
+            None => println!("frame rate     our clock {ms} ms; the title's own rate (30) left as it is"),
+        }
+    }
     // Masked stores redone as plain stores Rosetta can resume, so fault
     // tracking (`VICTORY_FAULT_TRACKING=1`) can run under Rosetta (#50).
     if let (Some(which), Some(original)) = (patching, original) {
@@ -182,6 +224,31 @@ pub fn run(
         let (n, refused) =
             victory_loader::wide::patch(image.base() as u64, std::path::Path::new(&list));
         println!("wide stores    {n} split into 128-bit halves ({refused} refused)");
+    }
+    // clzero loops run natively instead of an exception each (after the
+    // other code patches, which leave their sites' bytes as no loop).
+    #[cfg(windows)]
+    if std::env::var("VICTORY_PATCH_CLZERO").is_ok_and(|v| v.trim() == "1") {
+        let done = victory_loader::clzero::patch_loops(image.base() as u64, image.info());
+        println!(
+            "clzero loops   {} of {} made native ({} kept: a branch lands inside, or no stub reaches)",
+            done.native, done.found, done.kept
+        );
+    }
+    // Both off unless asked for: the title's timers stepping a fixed frame
+    // (`VICTORY_FIXED_CLOCK`, `VICTORY_CLOCK_LOG`) and freed pool slots held
+    // back before reuse (`VICTORY_POOL_DELAY`).
+    #[cfg(windows)]
+    if execute {
+        let (base, size) = (image.base() as u64, image.info().size_of_image as usize);
+        victory_loader::fixed_clock::apply_asked(base, size);
+        victory_loader::pool_delay::apply_asked(base, size);
+        // Freed managed-heap blocks held back before reuse (`VICTORY_GC_DELAY`).
+        victory_loader::gc_delay::apply_asked(base, size);
+        // A managed-heap block with a bad free slot list skipped (`VICTORY_GC_GUARD`).
+        victory_loader::gc_guard::apply_asked(base, size);
+        // The streaming request lists' 500 us a frame (`VICTORY_SRL_BUDGET_US`).
+        victory_loader::srl_budget::apply_asked(base, size);
     }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
@@ -272,7 +339,17 @@ pub fn run(
         return Ok(0);
     }
     victory_loader::report_crashes();
+    // A full title pool asserts and would end the run; behind its `int3` the
+    // allocator returns NULL and the title goes on without that element. On
+    // by default under Rosetta; setting `VICTORY_STEP_OVER` (to `0` for
+    // none) replaces the default.
+    #[cfg(windows)]
+    if victory_gpu::rosetta() && std::env::var_os("VICTORY_STEP_OVER").is_none() {
+        victory_loader::step_over_full_pools();
+        println!("full pools     stepped over (VICTORY_STEP_OVER=0 turns this off)");
+    }
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    victory_gpu::drawcost_traps(victory_loader::trap_counts);
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
@@ -347,6 +424,7 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::dump_stacks_on_schedule();
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
+    timers(image.base(), image.info().size_of_image as usize);
     poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
@@ -391,6 +469,47 @@ fn watch(base: usize, size: usize) {
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+}
+
+/// Debugging aid: `VICTORY_TIMER_LOG=1` logs the title's timers once a
+/// second (`victory_loader::frame_rate`): its frame time and limiter flag,
+/// and each timer's two times, step in seconds and in milliseconds. Whether
+/// game time keeps to the wall clock at any frame rate is read from these
+/// (foxhound fa08ad6).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn timers(base: usize, size: usize) {
+    use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
+    if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
+        return;
+    }
+    if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let u32_at = |rva: usize| {
+            // SAFETY: inside the mapped image (checked above), title data.
+            unsafe { ((base + rva) as *const u32).read_volatile() }
+        };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let timers: Vec<String> = TIMERS
+                .iter()
+                .map(|&t| {
+                    let step = f32::from_bits(u32_at(t + 0xc));
+                    format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
+                })
+                .collect();
+            eprintln!(
+                "VIctory: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
+                start.elapsed().as_millis(),
+                u32_at(FRAME_US),
+                u32_at(LIMITER_ON) & 0xff,
+                victory_gpu::frames_begun(),
+                timers.join(" | ")
+            );
         }
     });
 }

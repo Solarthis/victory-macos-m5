@@ -55,6 +55,16 @@ impl Ranges {
         self.0.splice(first..last, left.into_iter().chain(right));
     }
 
+    /// Whether `[from, to)` shares any byte with a range in the set.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn overlaps(&self, from: usize, to: usize) -> bool {
+        if from >= to {
+            return false;
+        }
+        let first = self.0.partition_point(|&(_, end)| end <= from);
+        self.0.get(first).is_some_and(|&(start, _)| start < to)
+    }
+
     /// The parts of `[from, to)` not in the set, in order.
     pub(crate) fn missing(
         &self,
@@ -75,6 +85,30 @@ impl Ranges {
                 (gap.0 < gap.1).then_some(gap)
             })
     }
+}
+
+/// Indices at which a queue piece must split into separate host submissions
+/// so that title copies keep their console order relative to earlier lists'
+/// buffer reads (`VICTORY_COPY_ORDER=split`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn copy_order_splits<'a>(
+    lists: impl IntoIterator<Item = (&'a Ranges, &'a [(usize, usize)], bool)>,
+) -> Vec<usize> {
+    let mut splits = Vec::new();
+    let mut reads: Vec<&Ranges> = Vec::new();
+    for (i, (read, copied, after_copy)) in lists.into_iter().enumerate() {
+        let changes = |reads: &[&Ranges]| {
+            copied
+                .iter()
+                .any(|&(at, len)| reads.iter().any(|r| r.overlaps(at, at.saturating_add(len))))
+        };
+        if !reads.is_empty() && (after_copy || changes(&reads)) {
+            splits.push(i);
+            reads.clear();
+        }
+        reads.push(read);
+    }
+    splits
 }
 
 /// How many of a submission's largest refresh ranges are logged.
@@ -166,7 +200,71 @@ impl fmt::Display for RefreshSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::{REFRESH_TOP, Ranges, RefreshSummary};
+    use super::{REFRESH_TOP, Ranges, RefreshSummary, copy_order_splits};
+
+    #[test]
+    fn overlaps_is_true_for_any_shared_byte() {
+        let mut r = Ranges::default();
+        assert!(!r.overlaps(0, usize::MAX));
+        r.insert(0x100, 0x120, 0);
+        r.insert(0x400, 0x500, 0);
+        for (from, to, want) in [
+            (0x100, 0x120, true),
+            (0x0, 0x101, true),
+            (0x11f, 0x200, true),
+            (0x0, 0x100, false),
+            (0x120, 0x400, false),
+            (0x110, 0x110, false),
+            (0x4ff, 0x500, true),
+            (0x500, 0x600, false),
+            (0x0, 0x1000, true),
+        ] {
+            assert_eq!(r.overlaps(from, to), want, "{from:#x}..{to:#x}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn a_piece_is_split_where_a_copy_changes_what_an_earlier_list_reads() {
+        let reads = |r: &[(usize, usize)]| {
+            let mut set = Ranges::default();
+            for &(from, to) in r {
+                set.insert(from, to, 0);
+            }
+            set
+        };
+        let (x, other, none) = (
+            reads(&[(0x1fe0, 0x2000)]),
+            reads(&[(0x9000, 0x9040)]),
+            reads(&[]),
+        );
+        let splits = |lists: &[(&Ranges, &[(usize, usize)], bool)]| {
+            copy_order_splits(lists.iter().copied())
+        };
+        assert!(splits(&[]).is_empty());
+        assert!(splits(&[(&x, &[], false), (&x, &[], false)]).is_empty());
+        assert!(splits(&[(&x, &[], false), (&other, &[(0x3000, 32)], false)]).is_empty());
+        assert!(splits(&[(&none, &[(0x1fe0, 32)], false), (&x, &[], false)]).is_empty());
+        assert!(splits(&[(&x, &[(0x1fe0, 32)], false)]).is_empty());
+        assert_eq!(splits(&[(&x, &[], false), (&x, &[(0x1fe0, 32)], false)]), [1]);
+        assert_eq!(splits(&[(&x, &[], false), (&none, &[(0x1fff, 0x1000)], false)]), [1]);
+        assert_eq!(
+            splits(&[(&x, &[], false), (&other, &[], false), (&none, &[(0x1ff0, 4)], false)]),
+            [2]
+        );
+        assert!(splits(&[(&none, &[(0x1fe0, 32)], true)]).is_empty());
+        assert_eq!(splits(&[(&x, &[], false), (&x, &[(0x1fe0, 32)], true)]), [1]);
+        assert_eq!(splits(&[(&none, &[], false), (&none, &[], true)]), [1]);
+        assert_eq!(
+            splits(&[
+                (&x, &[], false),
+                (&other, &[(0x1fe0, 32)], false),
+                (&none, &[(0x9000, 8)], false),
+                (&none, &[(0x1fe0, 32)], false),
+            ]),
+            [1, 2]
+        );
+    }
 
     /// Synthetic ranges arrive out of order: totals cover all of them, while
     /// the formatted largest are bounded and ties have a stable order.

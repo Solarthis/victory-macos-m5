@@ -204,7 +204,9 @@ fn build(
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })
     .expect("lower");
     let shader = HostShader {

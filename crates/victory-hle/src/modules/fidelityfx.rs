@@ -27,6 +27,7 @@ use victory_gpu::object::Object;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::core::Interface;
 
+use crate::modules::fsr4;
 use crate::{HleModule, hle_export};
 
 /// The PC build's upscaler, which has the five functions itself.
@@ -64,6 +65,22 @@ struct CreateUpscale {
     max_render: [u32; 2],
     max_output: [u32; 2],
     message: usize,
+}
+
+/// With `VICTORY_FSR4=720p` ([`fsr4`]), a context with a shipped preset
+/// takes its sizes.
+fn apply_fsr4_preset(upscale: &mut CreateUpscale) {
+    if !fsr4::enabled() {
+        return;
+    }
+    if let Some(preset) = fsr4::preset(
+        victory_gpu::console::current(),
+        upscale.max_render,
+        upscale.max_output,
+    ) {
+        upscale.max_render = preset.render;
+        upscale.max_output = preset.output;
+    }
 }
 
 /// The backend description: a device.
@@ -309,6 +326,7 @@ extern "C" fn ffxCreateContext(
     }
     // SAFETY: an upscaler description, by its type.
     let mut upscale = unsafe { desc.cast::<CreateUpscale>().read() };
+    apply_fsr4_preset(&mut upscale);
     let mut backend = Backend {
         header: Header {
             kind: HOST_BACKEND,

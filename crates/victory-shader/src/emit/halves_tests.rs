@@ -20,7 +20,7 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F; // s_waitcnt lgkmcnt(0)
 
 /// `s[40:43]`: the raw UAV at table dword 16 (s0 is the table's address).
-const PROLOGUE: [u32; 5] = [
+pub(super) const PROLOGUE: [u32; 5] = [
     0xBE84_0300, // s_mov_b32 s4, s0
     0xBE85_0380, // s_mov_b32 s5, 0
     0xF408_0A02,
@@ -29,7 +29,7 @@ const PROLOGUE: [u32; 5] = [
 ];
 
 /// `buffer_store_dword v<vdata>, v16, s[40:43], 0 offen offset:<offset>`.
-const fn store(vdata: u8, offset: u32) -> [u32; 2] {
+pub(super) const fn store(vdata: u8, offset: u32) -> [u32; 2] {
     [0xE070_1000 | offset, 0x800A_0010 | (vdata as u32) << 8]
 }
 
@@ -87,7 +87,7 @@ fn console(l: u32) -> [u32; 8] {
     ]
 }
 
-fn native(words: &[u32], wave64: bool, threads: u32, lds_bytes: u32) -> NativeProgram {
+pub(super) fn native(words: &[u32], wave64: bool, threads: u32, lds_bytes: u32) -> NativeProgram {
     let range = |kind, table_offset_dwords, dwords| UsedResource {
         kind,
         root: RootType::Table,
@@ -124,7 +124,7 @@ fn native(words: &[u32], wave64: bool, threads: u32, lds_bytes: u32) -> NativePr
     }
 }
 
-fn lowered(
+pub(super) fn lowered(
     native: &NativeProgram,
     host_wave32: bool,
 ) -> Result<lower::Lowered, crate::ShaderError> {
@@ -158,7 +158,9 @@ fn lowered_with(
         atomic_umax: false,
         bias_as_gradients: false,
         narrow_waves,
+        rt_miss: false,
         host_wave32,
+        mac: Default::default(),
     })
 }
 
@@ -936,7 +938,7 @@ fn lds_of_a_one_wave64_group_is_refused_in_halves() {
 /// `per_lane` dwords at `l * 32`, on every hardware adapter: in halves, and
 /// as one wave64 where the adapter runs 64-lane waves. A line per lane whose
 /// dwords differ from `want` (the console's, `per_lane` per lane).
-fn differences(words: &[u32], threads: u32, per_lane: usize, want: &[u32]) -> Vec<String> {
+pub(super) fn differences(words: &[u32], threads: u32, per_lane: usize, want: &[u32]) -> Vec<String> {
     differences_with(words, threads, per_lane, want, 0, false)
 }
 
@@ -963,7 +965,7 @@ fn differences_with(
 
 /// [`differences_with`] for a program of console waves of 64 lanes
 /// (`wave64`) or of 32, which a host of any wave size runs as it is.
-fn differences_in(
+pub(super) fn differences_in(
     wave64: bool,
     words: &[u32],
     threads: u32,

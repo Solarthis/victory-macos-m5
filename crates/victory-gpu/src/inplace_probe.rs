@@ -910,3 +910,55 @@ fn inplace_probe_6_remap_cpu_visible_tiles() {
         }
     }
 }
+
+#[cfg(feature = "diagnostics")]
+#[test]
+#[ignore = "D3DMetal hardware test: set VICTORY_ALIAS_PHYSICAL_BUFFERS=1"]
+fn xmem_sparse_import_observes_deferred_writes_and_remapping() {
+    use crate::alias::{PhysicalHeap, sparse};
+    use std::sync::Arc;
+    const BYTES: usize = 2 * K64;
+    assert!(sparse::physical_buffers_enabled());
+    let host = crate::host::host().unwrap();
+    let heap = Arc::new(PhysicalHeap::new(&host.device, BYTES).unwrap());
+    // SAFETY: allocate an owned, page-aligned range for the simulated title.
+    let title = unsafe {
+        mem::VirtualAlloc(std::ptr::null(), BYTES, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE)
+    } as usize;
+    assert_ne!(title, 0);
+    sparse::reserve_physical_buffer(title, BYTES);
+    let imported = crate::shadow::find(title as u64, BYTES as u64).unwrap();
+    assert!(imported.is_aliased());
+    let list = host.new_list().unwrap();
+    let (readback, data) = list.readback(host, BYTES as u64).unwrap();
+    let value = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let produce = value.clone();
+    list.defer_host(move || {
+        // SAFETY: the first title tile is live and the previous GPU
+        // submission has finished.
+        unsafe { (title as *mut u8).write_bytes(produce.load(std::sync::atomic::Ordering::Relaxed), K64) };
+    });
+    // SAFETY: open list and live resources of the same device. The source is
+    // promoted from COMMON to COPY_SOURCE when the list first uses it.
+    unsafe { list.list.CopyBufferRegion(&readback, 0, &imported.buffer, 0, BYTES as u64) };
+    list.close();
+
+    for (offset, byte) in [(0, 0x12), (K64, 0x74)] {
+        // SAFETY: the previous execute finished. The first tile is an
+        // owned view and heap remains alive until it is released below.
+        assert!(unsafe { heap.alias_view(title, offset, K64) });
+        sparse::update_physical_buffer(title, K64, Some((&heap, offset)));
+        value.store(byte, std::sync::atomic::Ordering::Relaxed);
+        host.execute(&[&list]);
+        // SAFETY: Host::execute waited for the copy. The whole output is mapped.
+        let observed = unsafe { std::slice::from_raw_parts(data, BYTES) };
+        assert!(observed[..K64].iter().all(|&actual| actual == byte));
+        assert!(observed[K64..].iter().all(|&actual| actual == 0));
+        // SAFETY: the heap is mapped and holds `offset`.
+        let at = unsafe { ((heap.cpu_address() + offset) as *const u8).read() };
+        assert_eq!(at, byte);
+    }
+    sparse::remove_test_window(title);
+    // SAFETY: release the allocation made by this test.
+    assert_ne!(unsafe { mem::VirtualFree(title as *mut _, 0, mem::MEM_RELEASE) }, 0);
+}

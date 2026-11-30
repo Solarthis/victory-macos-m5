@@ -415,8 +415,10 @@ fn build_wave32_cs(pattern: MaskPattern, div: Divergence, op_words: &[u32]) -> H
         atomic_umax: false,
         bias_as_gradients: false,
         narrow_waves: false,
+        rt_miss: false,
         host_wave32: false,
         view_marks: false,
+        mac: Default::default(),
     })
     .expect("lower");
 

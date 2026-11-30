@@ -21,16 +21,19 @@ fn main() {
     if let Some(exe) = env::var_os("DXC_EXE") {
         println!("cargo:rerun-if-changed={}", PathBuf::from(exe).display());
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("indirect-clamp.dxil");
-    let status = Command::new(compiler)
-        .args(["-T", "cs_6_0", "-E", "main", "-Fo"])
-        .arg(out)
-        .arg("src/indirect-clamp.hlsl")
-        .status()
-        .expect("start the configured DXC compiler");
-    assert!(
-        status.success(),
-        "DXC failed for the indirect argument clamp"
-    );
+    // The clamp, and its gather form for hoisted clamps (`VICTORY_CLAMP_GATHER`).
+    for (entry, file) in [("main", "indirect-clamp.dxil"), ("gather", "indirect-gather.dxil")] {
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(file);
+        let status = Command::new(&compiler)
+            .args(["-T", "cs_6_0", "-E", entry, "-Fo"])
+            .arg(out)
+            .arg("src/indirect-clamp.hlsl")
+            .status()
+            .expect("start the configured DXC compiler");
+        assert!(
+            status.success(),
+            "DXC failed for the indirect argument clamp ({entry})"
+        );
+    }
     println!("cargo:rustc-cfg=victory_dxc_clamp");
 }

@@ -19,6 +19,12 @@
 #[cfg(windows)]
 mod alias;
 #[cfg(windows)]
+mod ambient;
+#[cfg(windows)]
+mod ambient_estimate;
+#[cfg(any(windows, test))]
+mod ambient_estimate_set;
+#[cfg(windows)]
 mod bindless;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -31,15 +37,31 @@ mod compute;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+// Plain std, so its tests run everywhere.
+mod drawcost;
+pub use drawcost::{TRAP_KINDS, count_traps_with as drawcost_traps};
 pub mod descriptor;
 pub mod device;
+// Plain std, so its tests run everywhere.
+mod dispatch_census;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
+// mac: plain std, so its tests run everywhere.
+#[cfg(windows)]
+mod heap_worker;
+// mac: `VICTORY_FLICKER_WATCH`; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod flicker;
 pub mod frame;
+
+/// Frames the title has begun (its frame waits that ended), for logs.
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
 mod hold;
 #[cfg(windows)]
 mod host;
@@ -48,6 +70,10 @@ mod indirect;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
+#[cfg(all(windows, test))]
+mod drawcost_bench;
+#[cfg(any(windows, test))]
+mod mac_switches;
 #[cfg(windows)]
 mod memory;
 pub mod object;
@@ -64,10 +90,15 @@ mod ranges;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod recent;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod resident;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
 mod sampler;
+#[cfg(windows)]
+mod safecopy;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
@@ -76,6 +107,8 @@ pub mod signature;
 mod switch;
 #[cfg(windows)]
 mod tdr;
+#[cfg(any(windows, test))]
+mod texback;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]
@@ -84,6 +117,8 @@ mod twin;
 mod watch;
 #[cfg(windows)]
 mod widened;
+#[cfg(windows)]
+pub mod write_log;
 // Whether the host opens heaps over process memory (ignored by default).
 #[cfg(all(windows, test))]
 mod inplace_probe;
@@ -91,15 +126,21 @@ mod inplace_probe;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use copystat::CountingAlloc;
 #[cfg(windows)]
-pub use alias::{alias_region, enabled as alias_buffers, unalias_region};
+pub use alias::{SharedPages, alias_region, enabled as alias_buffers, port_constants, unalias_region, unified};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use alias::{PhysicalHeap, physical_heap};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use alias::sparse::{physical_buffers_enabled, reserve_physical_buffer, update_physical_buffer};
 #[cfg(windows)]
 pub use host::{MeshSupport, host_mesh_support, on_failure};
 #[cfg(windows)]
+pub use shadow::title_memory_write_combined;
+#[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
-    title_memory_remapped, writing as kernel_will_write,
+    SoftViews, Writing as KernelWrite, fault_tracking, own_views_asked, rosetta, soft_view_guards,
+    stores_need_patching, title_memory_aliased, title_memory_made_real, title_memory_remapped,
+    title_memory_shown_from, title_memory_unmapping, title_memory_written, use_soft_views,
+    writing as kernel_will_write,
 };
 
 /// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up

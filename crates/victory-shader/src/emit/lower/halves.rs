@@ -41,6 +41,17 @@
 //!   half's first lane ([`Lower::first_lane_across`]); refused where no
 //!   exchange can go ([`FIRST_ACROSS`]).
 //!
+//! Where a program is refused in this per-lane form and its group is one
+//! console wave, it is lowered again in lockstep
+//! ([`crate::structure::lockstep`], [`super::barriers::lockstep_eligible`]):
+//! every branch on a mask takes the console wave's decision
+//! ([`Lower::wave_test`]), so every block is one every lane runs together,
+//! and each exchange above can go anywhere. A first lane is then the first
+//! in the console wave's EXEC ([`Lower::first_active_lane_across`]), LDS is
+//! synced between every access that another lane's could cross, and
+//! `s_waitcnt_vscnt` (the console wave waiting for its stores before it
+//! goes on) is a group barrier.
+//!
 //! A refusal in a value no instruction ends up needing costs nothing (the
 //! lowering retries with that value missing), so a program is refused only
 //! when it really reads across halves.
@@ -142,7 +153,8 @@ impl Lower<'_> {
     /// lowered, where the reading instruction starts ([`Lower::level`],
     /// before any guard of its own).
     pub(super) fn across_at(&self, def: Option<usize>) -> Option<usize> {
-        if !self.step.get(def.unwrap_or(0)).copied().unwrap_or(false) {
+        // Local waves pass nothing: a half's own ballot goes anywhere.
+        if !self.local && !self.step.get(def.unwrap_or(0)).copied().unwrap_or(false) {
             return None;
         }
         match def {
@@ -159,8 +171,8 @@ impl Lower<'_> {
     pub(super) fn across_here(&self) -> bool {
         self.halves
             && !self.one_host_wave()
-            && self.cur == self.level
-            && self.step.get(self.cur_ir).copied().unwrap_or(false)
+            && (self.local
+                || self.cur == self.level && self.step.get(self.cur_ir).copied().unwrap_or(false))
     }
 
     /// The half of the console wave this lane is in: 0 or 1.
@@ -196,7 +208,18 @@ impl Lower<'_> {
     /// of an earlier exchange. A console wave with no upper half (a group not
     /// a multiple of 64) reads `missing` for it. Every lane of the group must
     /// run `at` together ([`in_step`]), in halves.
+    ///
+    /// Local waves ([`Lower::local`]) pass nothing: each half gets its own
+    /// value in its place and 0 in the other's.
     pub(super) fn exchange_halves(&mut self, own: V, missing: V, at: usize) -> Result<(V, V), Why> {
+        if self.local {
+            let half = self.half(at);
+            let zero = self.s.m.i32(0);
+            let upper = self.s.m.cmp(at, pred::NE, half, zero);
+            let lo = self.s.m.select(at, upper, zero, own);
+            let hi = self.s.m.select(at, upper, own, zero);
+            return Ok((lo, hi));
+        }
         let group: u32 = self.s.threads.map_or(0, |t| t.iter().product());
         // Two dwords per console wave, so the high dword of the last one is
         // inside even where the group has no upper half.
@@ -254,6 +277,14 @@ impl Lower<'_> {
         let (k31, k32, zero) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(0));
         let index = self.s.m.bin(c, Bin::And, lane, k31);
         self.s.flags |= flags::WAVE_OPS;
+        // Local waves: the lane of that number in this half, only where any
+        // lane read is taken that way.
+        if self.local {
+            if !self.local_any {
+                return Err(super::local::LANE_IN_HALF);
+            }
+            return Ok(self.read_lane(x, index));
+        }
         let own = self.read_lane(x, index);
         let (lo, hi) = self.exchange_halves(own, zero, c)?;
         let upper = self.s.m.bin(c, Bin::And, lane, k32);
@@ -271,7 +302,46 @@ impl Lower<'_> {
         let own = self
             .s
             .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        if self.local {
+            return Ok(own);
+        }
         Ok(self.exchange_halves(own, zero, c)?.0)
+    }
+
+    /// `v_readfirstlane_b32` of `x` in lockstep: the value of the console
+    /// wave's first lane in EXEC (`lo`, `hi`), or of lane 0 where EXEC is
+    /// empty, as the console reads it.
+    pub(super) fn first_active_lane_across(&mut self, x: V, lo: V, hi: V) -> Result<V, Why> {
+        let c = self.cur;
+        let (zero, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let first_lo = self.unary_bits(c, 32, lo);
+        let first_hi = self.unary_bits(c, 32, hi);
+        let first_hi = self.s.m.bin(c, Bin::Add, first_hi, k32);
+        let no_hi = self.s.m.cmp(c, pred::EQ, hi, zero);
+        let first_hi = self.s.m.select(c, no_hi, zero, first_hi);
+        let in_lo = self.s.m.cmp(c, pred::NE, lo, zero);
+        let lane = self.s.m.select(c, in_lo, first_lo, first_hi);
+        self.read_lane_across(x, lane)
+    }
+
+    /// The decision of the console wave at the branch that ends the block
+    /// being lowered (`test`, in lockstep): whether any lane of the wave, or
+    /// every lane, is in the tested mask.
+    pub(super) fn wave_test(&mut self, test: WaveTest) -> Result<V, Why> {
+        let at = self.cur;
+        let mut bit = self.boolean(test.lanes, at)?;
+        // "Every lane is" as "no lane is not": a group of one wave64 has
+        // all 64 lanes.
+        if test.all {
+            let yes = self.s.m.bool(true);
+            bit = self.s.m.bin(self.cur, Bin::Xor, bit, yes);
+        }
+        let (lo, hi) = self.ballot_across_halves(bit, self.cur)?;
+        let c = self.cur;
+        let both = self.s.m.bin(c, Bin::Or, lo, hi);
+        let zero = self.s.m.i32(0);
+        let p = if test.all { pred::EQ } else { pred::NE };
+        Ok(self.s.m.cmp(c, p, both, zero))
     }
 
     /// A whole-wave reduction or prefix of `op`, in halves
@@ -290,9 +360,11 @@ impl Lower<'_> {
     ) -> Result<V, Why> {
         use super::super::wave::Op;
         let c = self.cur;
-        let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
+        // AddH's half totals are accumulated in f32 and rounded to f16 by
+        // the caller, as the single-wave lowering does.
+        let float = matches!(op, Op::AddF | Op::AddH | Op::MinF | Op::MaxF);
         let bits = if float { self.as_int(total) } else { total };
-        let missing = self.s.m.i32(ident);
+        let missing = self.s.m.i32(if op == Op::AddH { 0 } else { ident });
         let (lo, hi) = self.exchange_halves(bits, missing, c)?;
         let (lo, hi) = if float {
             (self.as_float(lo), self.as_float(hi))
@@ -311,7 +383,7 @@ impl Lower<'_> {
             l.s.m.select(c, less, lo, hi)
         };
         Ok(match op {
-            Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
+            Op::AddU | Op::AddF | Op::AddH => self.s.m.bin(c, Bin::Add, lo, hi),
             Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
             Op::And => self.s.m.bin(c, Bin::And, lo, hi),
             Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
@@ -322,9 +394,82 @@ impl Lower<'_> {
             // FMin, FMax: as the host's own wave minimum and maximum.
             Op::MinF => self.binary(36, lo, hi),
             Op::MaxF => self.binary(35, lo, hi),
-            Op::AddH => return Err("a 16-bit wave reduction over both 32-lane halves"),
         })
     }
+
+    /// A host wave's ballot (`lo`, `hi`, taken in block `at`) as the console
+    /// wave's mask when half-local reads (`Mac::halves_local`) answer without
+    /// exchanging: the lower half's 32 bits go into `lo`, the upper half's
+    /// into `hi`, and the other half's bits are 0.
+    pub(super) fn half_ballot(&mut self, at: usize, (lo, hi): (V, V)) -> (V, V) {
+        if !self.halves {
+            return (lo, hi);
+        }
+        let lane = self.console_lane();
+        let (half, zero) = (self.s.m.i32(HALF), self.s.m.i32(0));
+        let upper = self.s.m.cmp(at, pred::IUGE, lane, half);
+        (
+            self.s.m.select(at, upper, zero, lo),
+            self.s.m.select(at, upper, lo, zero),
+        )
+    }
+
+    /// The word and bit of console lane `lane` in a host wave's ballot, and
+    /// the host lane to read it at (in halves, `lane & 31` in word 0).
+    pub(super) fn ballot_bit(&self, lane: u32) -> (u32, u32, u32) {
+        ballot_bit(lane, self.halves)
+    }
+
+    /// Whether the first-lane read `inst` (of the block being lowered) can
+    /// only run in one thread of the group (`Mac::walk`; `halfwave50 e566e1d`):
+    /// the group is one row of threads, and every lane that reaches the read
+    /// passed a compare of the thread id with a constant (`v_cmp_eq_u32 vcc,
+    /// 0, v0`, with EXEC narrowed to it), and runs it without a further guard.
+    /// EXEC there is that one lane on the console too, so the first lane is
+    /// the reader and the read is its own value.
+    pub(super) fn first_alone(&self, inst: &Inst) -> bool {
+        let (x, b) = (self.x, self.cur_ir);
+        let (p, st) = (x.p, x.st);
+        let row = self.s.threads.is_some_and(|t| t[1] * t[2] == 1);
+        let i = p.blocks[b].insts.iter().position(|q| std::ptr::eq(q, inst));
+        if !(x.mac.walk && row && i.is_some_and(|i| st.guards[b][i].is_none())) {
+            return false;
+        }
+        let id = p.inputs.iter().find(|r| r.0 == Reg::V(0)).map(|r| r.1);
+        let is_id = |v: Value| {
+            Some(v) == id
+                && x.io
+                    .inputs
+                    .iter()
+                    .any(|n| n.0 == v && matches!(n.1, Input::ThreadIdInGroup(0)))
+        };
+        let reach = [(st.reach[b], true)];
+        p.blocks.iter().flat_map(|q| &q.insts).any(|c| {
+            let Fields::Valu(v) = &c.fields else {
+                return false;
+            };
+            let with_id = match v.src[..] {
+                [Operand::Const(_), Operand::Vector { reg, .. }]
+                | [Operand::Vector { reg, .. }, Operand::Const(_)] => {
+                    c.read(Reg::V(reg)).is_some_and(is_id)
+                }
+                _ => false,
+            };
+            matches!(c.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32")
+                && with_id
+                && c.writes.iter().any(|w| {
+                    matches!(w.0, Reg::S(_)) && st.bools.decides(&reach, Atom::Lane(w.1)) == Some(true)
+                })
+        })
+    }
+}
+
+/// [`Lower::ballot_bit`]: in halves the host wave's own lane `lane & 31`,
+/// whose bit is in the ballot's first word (a host wave of 32 lanes has no
+/// second).
+fn ballot_bit(lane: u32, halves: bool) -> (u32, u32, u32) {
+    let at = if halves { lane & (HALF - 1) } else { lane };
+    (at / 32, at % 32, at)
 }
 
 /// Why a lane mask read as data stops in halves: it is written where the
@@ -458,7 +603,7 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
     let mut same: HashSet<Value> = HashSet::new();
     loop {
         let alike_atom = |same: &HashSet<Value>, a: &Atom| match *a {
-            Atom::Uniform(_) => true,
+            Atom::Uniform(_) | Atom::Wave(_) => true,
             Atom::Lane(v) => same.contains(&v),
             _ => false,
         };

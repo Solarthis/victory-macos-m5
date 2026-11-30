@@ -6,8 +6,10 @@
 //! copies title memory whole: about 129 GB per frame once the world
 //! streams in (#50). Knowing where the title uses these stores is the
 //! first step to patching them so tracking can come back on. The scan
-//! reads bytes, not decoded instructions, so a match inside another
-//! instruction's bytes is possible, though rare.
+//! reads bytes, not decoded instructions, so a match can sit inside another
+//! instruction's bytes (one did, in the 11-26 title image); [`patch`] takes
+//! only matches that a walk from their function's start lands on
+//! (`crate::length`).
 
 use victory_pe::ImageInfo;
 use victory_pe::layout::section_flags;
@@ -458,9 +460,26 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize
         VirtualAlloc, VirtualProtect,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // The scan reads bytes: a match is patched only when a walk from its
+    // function's start lands on it (`crate::length`). Patching one inside
+    // another instruction rewrites the code around it.
+    let functions = crate::length::functions(info, file);
+    let begins = |rva: u32| {
+        code_at(info, file, rva).is_some_and(|(code, at)| {
+            crate::length::begins_instruction(code, rva - at as u32, &functions, rva) == Some(true)
+        })
+    };
+    let mut refused = Vec::new();
     let mut stores: Vec<(u32, Store)> = masked_stores(info, file)
         .into_iter()
         .filter(|m| wanted.picks(m.rva))
+        .filter(|m| {
+            let ok = begins(m.rva);
+            if !ok {
+                refused.push(m.rva);
+            }
+            ok
+        })
         .filter_map(|m| {
             let (code, at) = code_at(info, file, m.rva)?;
             Some((m.rva, decode_store(code, at)?))
@@ -468,7 +487,11 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize
         .collect();
     // Named RVAs the scan did not find: plain 256-bit stores (#144).
     for &rva in &wanted.rvas {
-        if stores.iter().any(|(r, _)| *r == rva) {
+        if stores.iter().any(|(r, _)| *r == rva) || refused.contains(&rva) {
+            continue;
+        }
+        if !begins(rva) {
+            refused.push(rva);
             continue;
         }
         match code_at(info, file, rva).and_then(|(code, at)| decode_wide_move(code, at)) {
@@ -478,6 +501,14 @@ pub fn patch(base: u64, info: &ImageInfo, file: &[u8], wanted: &Wanted) -> usize
                 "not a masked store or a plain 256-bit store; left as it is"
             ),
         }
+    }
+    if !refused.is_empty() {
+        let first: Vec<String> = refused.iter().take(16).map(|r| format!("{r:#x}")).collect();
+        tracing::warn!(
+            n = refused.len(),
+            rvas = %first.join(" "),
+            "masked store matches that are not instructions (inside another one's bytes, or code the walk cannot read): left as they are"
+        );
     }
     if stores.is_empty() {
         return 0;

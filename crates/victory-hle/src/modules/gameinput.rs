@@ -1300,10 +1300,51 @@ mod host {
         });
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
-        keys.iter()
+        let mut down: Vec<u8> = keys
+            .iter()
             .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
             .map(|&(_, vk)| vk)
-            .collect()
+            .collect();
+        down.extend(held_file());
+        down
+    }
+
+    /// `VICTORY_HOLD_FILE=<path>`: the keys named in that file (comma or
+    /// newline separated, same names as `VICTORY_KEYS`) are held while
+    /// they are listed. Re-read at most every 30 ms. Live input for runs
+    /// whose window cannot have focus.
+    fn held_file() -> Vec<u8> {
+        static PATH: LazyLock<Option<std::path::PathBuf>> =
+            LazyLock::new(|| std::env::var_os("VICTORY_HOLD_FILE").map(Into::into));
+        static CACHE: Mutex<Option<(Instant, Vec<u8>)>> = Mutex::new(None);
+        let Some(path) = PATH.as_ref() else { return Vec::new() };
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, keys)) = cache.as_ref()
+            && at.elapsed() < Duration::from_millis(30)
+        {
+            return keys.clone();
+        }
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let keys: Vec<u8> = text
+            .split([',', '\n'])
+            .filter_map(|k| match k.trim() {
+                "Enter" => Some(0x0D),
+                "Esc" => Some(0x1B),
+                "Tab" => Some(0x09),
+                "Back" => Some(0x08),
+                "Up" => Some(0x26),
+                "Down" => Some(0x28),
+                "Left" => Some(0x25),
+                "Right" => Some(0x27),
+                "Space" => Some(0x20),
+                k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+                    Some(k.as_bytes()[0].to_ascii_uppercase())
+                }
+                _ => None,
+            })
+            .collect();
+        *cache = Some((Instant::now(), keys.clone()));
+        keys
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

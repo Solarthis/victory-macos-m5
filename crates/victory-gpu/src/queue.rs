@@ -110,6 +110,23 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Queue>(this)
 }
 
+#[cfg(windows)]
+fn coalesce_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_COALESCE_SUBMIT").is_ok_and(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn ensure_pump_timer() {
+    static TIMER: std::sync::Once = std::sync::Once::new();
+    TIMER.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory held work".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            pump_held_if_free(Why::Timer);
+        });
+    });
+}
+
 /// Queues the lists' host lists behind what the queue holds, and runs what
 /// may run (`crate::hold`; decision 0007).
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -128,6 +145,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             }
         }
         account().submissions += 1;
+        if coalesce_submit() && held.len() < 128 {
+            ensure_pump_timer();
+            return;
+        }
         pump(&mut held, Why::Submission);
         return;
     }
@@ -172,6 +193,104 @@ pub(crate) fn pump_held(why: Why) {
     let _ = why;
 }
 
+/// `VICTORY_PUMP_ON_RETIRE` (`1`, or `abK` with the draw cost profile's A/B
+/// schedule; off by default): held work is tested after every retired
+/// submission's bottom-of-pipe writes, not only after one whose retirement
+/// moved a fence, so a segment those writes release does not wait for the
+/// 2 ms timer.
+#[cfg(windows)]
+fn pump_on_retire() -> crate::drawcost::Experiment {
+    static ASKED: std::sync::OnceLock<crate::drawcost::Experiment> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = parse_pump_on_retire(std::env::var("VICTORY_PUMP_ON_RETIRE").ok().as_deref());
+        if asked != crate::drawcost::Experiment::Off {
+            tracing::info!(?asked, "VICTORY_PUMP_ON_RETIRE: held work is tested after every retired submission");
+        }
+        asked
+    })
+}
+
+fn parse_pump_on_retire(value: Option<&str>) -> crate::drawcost::Experiment {
+    crate::drawcost::Experiment::parse(value, false)
+}
+
+/// Whether a retired submission is followed by a pump of held work.
+fn pumps_after_retire(moved_a_fence: bool, on_retire: bool) -> bool {
+    moved_a_fence || on_retire
+}
+
+/// A submission has retired, its bottom-of-pipe writes made; `moved_a_fence`:
+/// work that waited for it ran ([`crate::host::Host::when_retired`]).
+#[cfg(windows)]
+pub(crate) fn pump_retired(moved_a_fence: bool) {
+    if pumps_after_retire(moved_a_fence, pump_on_retire().on()) {
+        pump_held_if_free(Why::Fence);
+    }
+}
+
+/// The value writes of lists sent to the host GPU and not yet made, by list
+/// (diagnostics: where a blocked head's writer is).
+#[cfg(windows)]
+type Sent = Vec<(usize, Vec<crate::hold::ValueWrite>)>;
+
+#[cfg(windows)]
+static SENT: std::sync::Mutex<Sent> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(windows)]
+fn sent() -> std::sync::MutexGuard<'static, Sent> {
+    SENT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `list` goes to the host GPU (nothing without the draw cost profile).
+#[cfg(windows)]
+fn note_sent(list: &crate::host::HostList) {
+    if !crate::drawcost::on() {
+        return;
+    }
+    let writes = list.value_writes();
+    if !writes.is_empty() {
+        sent().push((std::ptr::from_ref(list) as usize, writes));
+    }
+}
+
+/// `list`'s bottom-of-pipe writes are made.
+#[cfg(windows)]
+pub(crate) fn note_written(list: &crate::host::HostList) {
+    if !crate::drawcost::on() {
+        return;
+    }
+    let mut sent = sent();
+    if let Some(i) = sent.iter().position(|s| s.0 == std::ptr::from_ref(list) as usize) {
+        sent.remove(i);
+    }
+}
+
+/// Counts blocked heads (only those not counted before, with `new_only`) by
+/// where their writer is: sent, held, unknown.
+#[cfg(windows)]
+fn count_writers(held: &mut Holding, new_only: bool) -> [u32; 3] {
+    let mut counts = [0; 3];
+    // Held while memory is read: no write leaves the list meanwhile.
+    let sent = sent();
+    let heads = held.blocked_heads(new_only, &read_value);
+    if heads.is_empty() {
+        return counts;
+    }
+    let in_flight: Vec<crate::hold::ValueWrite> = sent.iter().flat_map(|s| s.1.iter().copied()).collect();
+    let queued: Vec<crate::hold::ValueWrite> = held.held_segments().flat_map(|s| s.value_writes()).collect();
+    for unmet in heads {
+        counts[crate::hold::writer(&unmet, &in_flight, &queued, &read_value) as usize] += 1;
+    }
+    counts
+}
+
+/// How many items queues hold, if the held-work lock is free (`None`: a
+/// pump or a title call has it): for the stall line of `crate::host`.
+#[cfg(windows)]
+pub(crate) fn held_len() -> Option<usize> {
+    HELD.try_lock().ok().map(|held| held.len())
+}
+
 /// The same unless another thread is at it (calls that poll: a fence's
 /// value, our timer).
 pub(crate) fn pump_held_if_free(why: Why) {
@@ -205,16 +324,40 @@ fn pump(held: &mut Holding, why: Why) {
     let started = std::time::Instant::now();
     let mut ran = std::time::Duration::ZERO;
     let mut run = |_: usize, segments: Vec<std::sync::Arc<crate::host::HostList>>| {
-        let lists: Vec<&crate::host::HostList> = segments.iter().map(|s| &**s).collect();
-        let at = std::time::Instant::now();
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
-        host.execute(&lists);
-        ran += at.elapsed();
-        drop(lists);
-        segments.into_iter().for_each(crate::list::recycle);
+        for part in crate::host::copy_order_parts(segments) {
+            part.iter().for_each(|s| note_sent(s));
+            // `VICTORY_RETIRE_LATE`: back once sent; the retire thread waits,
+            // copies back and recycles (the next submission waits for it).
+            if crate::host::retire_late() {
+                let at = std::time::Instant::now();
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
+                host.execute_late(part);
+                ran += at.elapsed();
+                continue;
+            }
+            let lists: Vec<&crate::host::HostList> = part.iter().map(|s| &**s).collect();
+            let at = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::PumpExecutes, 1);
+            host.execute(&lists);
+            ran += at.elapsed();
+            drop(lists);
+            part.into_iter().for_each(crate::list::recycle);
+        }
     };
     let mut signal = |f: usize, value: u64| {
+        // `VICTORY_RETIRE_LATE`: the fence moves once the work before it
+        // has retired (its writes back, its bottom-of-pipe writes made).
+        if crate::host::retires_late() {
+            // `VICTORY_SUBMIT_AHEAD`: without waiting here; the retire
+            // thread moves the fence (`Host::when_retired`).
+            host.when_retired(Box::new(move || {
+                crate::fence::set(f as This, value);
+                crate::fence::let_go(f as This);
+            }));
+            return;
+        }
         crate::fence::set(f as This, value);
         crate::fence::let_go(f as This);
     };
@@ -229,9 +372,17 @@ fn pump(held: &mut Holding, why: Why) {
         a.pump += started.elapsed().saturating_sub(ran);
         a.pieces += pumped.pieces;
         a.segments += pumped.segments;
+        a.joined += pumped.joined;
         a.unknown += pumped.unknown;
         for (queue, waited) in pumped.waited {
             a.released.push((kind(queue), waited, why));
+        }
+    }
+    if crate::drawcost::on() {
+        let new = count_writers(held, true);
+        if new != [0; 3] {
+            let mut a = account();
+            a.writers.iter_mut().zip(new).for_each(|(sum, n)| *sum += n);
         }
     }
     // Once work stays held, a timer tests it every 2 ms: memory the title
@@ -239,13 +390,7 @@ fn pump(held: &mut Holding, why: Why) {
     if held.is_empty() {
         return;
     }
-    static TIMER: std::sync::Once = std::sync::Once::new();
-    TIMER.call_once(|| {
-        let _ = std::thread::Builder::new().name("victory held work".into()).spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            pump_held_if_free(Why::Timer);
-        });
-    });
+    ensure_pump_timer();
 }
 
 /// The value a wait tests (4 or 8 bytes), if the memory can be read.
@@ -269,6 +414,9 @@ struct Account {
     submissions: u32,
     pieces: u32,
     segments: u32,
+    /// Queues whose pieces ran in another queue's host submission
+    /// (`VICTORY_JOIN_QUEUES`, `crate::hold::Held::pump`).
+    joined: u32,
     /// Segments that waited: queue type, how long, what ran them.
     released: Vec<(u32, std::time::Duration, Why)>,
     unknown: u32,
@@ -276,6 +424,9 @@ struct Account {
     mappings: u32,
     /// Time in the pump outside host submissions.
     pump: std::time::Duration,
+    /// Heads newly found blocked, by where their writer was: sent, held,
+    /// unknown (`VICTORY_DRAWCOST=1`).
+    writers: [u32; 3],
 }
 
 #[cfg(windows)]
@@ -289,9 +440,34 @@ fn account() -> std::sync::MutexGuard<'static, Account> {
 #[cfg(windows)]
 fn account_frame(frame: u64) {
     let (cuts, early) = crate::list::take_cuts();
+    let (copy_cuts, copy_splits) = (
+        crate::list::take_copy_cuts(),
+        crate::host::take_copy_splits(),
+    );
     let (fence_waits, fence_waited) = crate::fence::take_waited();
     let a = std::mem::take(&mut *account());
     let blocked = held().blocked(&read_value);
+    if crate::drawcost::on() {
+        let at_present = count_writers(&mut held(), false);
+        tracing::info!(
+            frame,
+            new = ?a.writers,
+            at_present = ?at_present,
+            retire_overlaps = crate::host::take_retire_overlaps(),
+            pump_on_retire = pump_on_retire().on(),
+            "held writers this frame (blocked heads by where their writer is: sent/held/unknown; submissions the \
+             retire thread began while one it had sent was not retired)"
+        );
+    }
+    if copy_cuts > 0 || copy_splits > 0 {
+        tracing::info!(
+            frame,
+            copy_cuts,
+            copy_splits,
+            pieces = a.pieces,
+            "copy order this frame (VICTORY_COPY_ORDER=split)"
+        );
+    }
     if a.released.is_empty() && blocked.is_empty() && a.forced == 0 && a.unknown == 0 && a.mappings == 0 {
         return;
     }
@@ -305,6 +481,7 @@ fn account_frame(frame: u64) {
         submissions = a.submissions,
         pieces = a.pieces,
         segments = a.segments,
+        joined = a.joined,
         cuts,
         early_resets = early,
         waited = a.released.len(),
@@ -312,7 +489,8 @@ fn account_frame(frame: u64) {
         pump_ms = a.pump.as_secs_f64() * 1e3,
         fence_waits,
         fence_wait_ms = fence_waited.as_secs_f64() * 1e3,
-        "held work this frame (submissions; host submissions, segments; lists cut at waits; lists reset or released \
+        "held work this frame (submissions; host submissions, segments, queues joined into another's \
+         (VICTORY_JOIN_QUEUES); lists cut at waits; lists reset or released \
          while held, each keeping its own host list; segments that waited, released by \
          submission/signal/wait/fence/present/timer {by:?}; time in the pump outside host submissions; events the          title waited on for fence values and their summed waits); held at the present: {}",
         blocked.len()
@@ -346,14 +524,20 @@ fn account_frame(frame: u64) {
     }
 }
 
-/// One plane of a `PresentX` call (0x48-byte stride): frame token,
-/// resource count, and pointer to the plane's resources.
+/// One plane of a `PresentX` call (0x48-byte stride), as Grand Theft Auto
+/// VI fills it (title+0x2482300): frame token, resource count, the plane's
+/// resources, a source rectangle for each (texels), the rectangle of the
+/// screen it goes to (fractions of it), and the value the title keeps with
+/// each plane, taken to be its colour space.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
-    _rest: [u64; 6],
+    source: *const [i32; 4],
+    destination: *const [f32; 4],
+    color_space: u32,
+    _rest: [u64; 3],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 0x48);
 /// Submission tagged with the frame it belongs to `(count, lists, frame
@@ -386,8 +570,26 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         if held.holds_work(this as usize) {
             crate::fence::keep(fence);
             held.push(this as usize, Item::Signal(fence as usize, value));
+            if coalesce_submit() && held.len() < 128 {
+                ensure_pump_timer();
+                return S_OK;
+            }
         } else {
-            crate::fence::set(fence, value);
+            // `VICTORY_RETIRE_LATE`: work the queue held may have run but not
+            // yet retired.
+            if crate::host::retires_late()
+                && let Some(host) = crate::host::host()
+            {
+                // As the pump's signal: kept until it has moved.
+                crate::fence::keep(fence);
+                let at = fence as usize;
+                host.when_retired(Box::new(move || {
+                    crate::fence::set(at as This, value);
+                    crate::fence::let_go(at as This);
+                }));
+            } else {
+                crate::fence::set(fence, value);
+            }
         }
         // Another queue may wait for this fence.
         pump(&mut held, Why::Signal);
@@ -481,18 +683,36 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Every plane's resources. Only the start of a plane description is
-/// known (token, count, resources), so the planes after the first are
-/// found by their stride: the first offset past the first plane where the
-/// same frame token is followed by a count of 1 to 16 and a list whose
-/// first entry is one of our resources. All reads there are checked.
+/// What one plane of a present names.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Found {
+    resources: Vec<This>,
+    /// The first resource's source rectangle, where it can be read.
+    source: Option<[i32; 4]>,
+    /// The rectangle of the screen it goes to, where it can be read.
+    destination: Option<[f32; 4]>,
+    color_space: u32,
+}
+
+/// Every plane of a present. The planes after the first are found by their
+/// stride: the first offset past the first plane where the same frame token
+/// is followed by a count of 1 to 16 and a list whose first entry is one of
+/// our resources. All reads there are checked.
 #[cfg(windows)]
-fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
-    let read_u64 = |at: usize| {
-        let mut b = [0u8; 8];
-        crate::host::read_into(at as *const u8, &mut b).then(|| u64::from_le_bytes(b))
+fn find_planes(planes: u32, plane: *const Plane) -> Vec<Found> {
+    fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
+        let mut b = [0u8; N];
+        crate::host::read_into(at as *const u8, &mut b).then_some(b)
+    }
+    let read_u64 = |at: usize| read::<8>(at).map(u64::from_le_bytes);
+    // Four 32-bit values behind the pointer at `at`.
+    let rect = |at: usize| -> Option<[[u8; 4]; 4]> {
+        let to = read_u64(at)? as usize;
+        let b = read::<16>((to != 0).then_some(to)?)?;
+        Some(std::array::from_fn(|i| std::array::from_fn(|k| b[4 * i + k])))
     };
-    let list = |at: usize| -> Option<Vec<This>> {
+    let found = |at: usize| -> Option<Found> {
         let count = read_u64(at + 8)? as u32;
         let resources = read_u64(at + 16)? as usize;
         if !(1..=16).contains(&count) || resources == 0 {
@@ -501,13 +721,20 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
         let all: Option<Vec<This>> = (0..count as usize)
             .map(|i| read_u64(resources + 8 * i).map(|r| r as This))
             .collect();
-        all.filter(|r| r.iter().all(|&r| crate::resource::is_resource(r)))
+        let resources = all.filter(|r| r.iter().all(|&r| crate::resource::is_resource(r)))?;
+        Some(Found {
+            resources,
+            source: rect(at + std::mem::offset_of!(Plane, source)).map(|r| r.map(i32::from_le_bytes)),
+            destination: rect(at + std::mem::offset_of!(Plane, destination))
+                .map(|r| r.map(f32::from_le_bytes)),
+            color_space: read_u64(at + std::mem::offset_of!(Plane, color_space)).map_or(0, |v| v as u32),
+        })
     };
     let base = plane as usize;
     if planes == 0 || base == 0 {
         return Vec::new();
     }
-    let Some(first) = list(base) else {
+    let Some(first) = found(base) else {
         return Vec::new();
     };
     let mut all = vec![first];
@@ -515,10 +742,10 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
         && let Some(token) = read_u64(base)
         && let Some(stride) = (24..=256)
             .step_by(8)
-            .find(|&o| read_u64(base + o) == Some(token) && list(base + o).is_some())
+            .find(|&o| read_u64(base + o) == Some(token) && found(base + o).is_some())
     {
         for k in 1..planes.min(4) as usize {
-            match list(base + k * stride) {
+            match found(base + k * stride) {
                 Some(r) => all.push(r),
                 None => break,
             }
@@ -528,18 +755,23 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
 }
 
 /// Logs what the title presents whenever it changes: each plane's
-/// resources as (width, height, host format) (#15: the first plane held a
-/// black 1920x1080 texture while a larger render target held the picture).
+/// resources as (width, height, host format), its rectangles and colour
+/// space, and the planes put on screen (#15).
 #[cfg(windows)]
-fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
+fn log_planes(frame: u64, planes: u32, found: &[Found], shown: &[usize]) {
     use std::sync::Mutex;
     /// A resource's width, height and host format.
-    type Shown = (u64, u32, i32);
-    static LAST: Mutex<Option<(u32, Vec<Vec<Shown>>)>> = Mutex::new(None);
-    let sizes: Vec<Vec<Shown>> = found
+    type Size = (u64, u32, i32);
+    /// A plane's resources, rectangles and colour space.
+    type Described = (Vec<Size>, Option<[i32; 4]>, Option<[f32; 4]>, u32);
+    /// The plane count, each plane's description and the planes shown.
+    type Presented = (u32, Vec<Described>, Vec<usize>);
+    static LAST: Mutex<Option<Presented>> = Mutex::new(None);
+    let described: Vec<Described> = found
         .iter()
         .map(|plane| {
-            plane
+            let sizes = plane
+                .resources
                 .iter()
                 .map(|&r| {
                     crate::resource::host_resource(r).map_or((0, 0, -1), |t| {
@@ -548,31 +780,32 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
                         (d.Width, d.Height, d.Format.0)
                     })
                 })
-                .collect()
+                .collect();
+            (sizes, plane.source, plane.destination, plane.color_space)
         })
         .collect();
-    let now = Some((planes, sizes));
+    let now = Some((planes, described, shown.to_vec()));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != now {
-        let (planes, sizes) = now.as_ref().expect("just set");
+        let (planes, described, shown) = now.as_ref().expect("just set");
         tracing::info!(
             frame,
             planes,
-            found = sizes.len(),
-            shown,
-            resources = ?sizes,
-            "presented planes: each plane's resources as (width, height, format); the first resource of plane `shown` is shown"
+            found = described.len(),
+            ?shown,
+            plane = ?described,
+            "presented planes, each as (resources as (width, height, format), source rectangle, destination rectangle, colour space); those shown, bottom first"
         );
         *last = now;
     }
 }
 
-/// The plane whose first resource is shown: `VICTORY_PRESENT_PLANE=<n>`
-/// (counted from 0) when that plane was found, else the plane whose first
-/// resource has the most pixels (#15: on Series S plane 0 is a 1920x1080
-/// overlay and plane 1 the 3840x2160 picture). Ties keep the earlier plane.
+/// The planes put on screen, bottom first: the one `VICTORY_PRESENT_PLANE=<n>`
+/// (counted from 0) names when it was found; else, when blending, the first
+/// resource of each plane that has one; else the largest (#15: on Series S
+/// plane 0 is the 1920x1080 world and plane 1 the 3840x2160 interface).
 #[cfg(windows)]
-fn shown_plane(found: &[Vec<This>]) -> usize {
+fn shown_planes(found: &[Found]) -> Vec<usize> {
     static PLANE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let want = *PLANE.get_or_init(|| {
         std::env::var("VICTORY_PRESENT_PLANE").ok().and_then(|v| v.parse().ok())
@@ -580,39 +813,38 @@ fn shown_plane(found: &[Vec<This>]) -> usize {
     let areas: Vec<u64> = found
         .iter()
         .map(|plane| {
-            plane.first().and_then(|&r| crate::resource::host_resource(r)).map_or(0, |t| {
+            plane.resources.first().and_then(|&r| crate::resource::host_resource(r)).map_or(0, |t| {
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };
                 d.Width * u64::from(d.Height)
             })
         })
         .collect();
-    pick_plane(want, &areas)
+    pick_planes(want, crate::composite::wanted(), &areas)
 }
 
-/// The plane to show given an override and each plane's first resource
-/// area (0 when unknown): the override when in range, else the largest.
-#[cfg(any(windows, test))]
-fn pick_plane(want: Option<usize>, areas: &[u64]) -> usize {
+/// [`shown_planes`] given the override, whether planes are blended and each
+/// plane's first resource area (0 when it has no host texture).
+#[cfg(windows)]
+fn pick_planes(want: Option<usize>, blend: bool, areas: &[u64]) -> Vec<usize> {
     if let Some(w) = want
         && w < areas.len()
     {
-        return w;
+        return vec![w];
     }
-    let mut best = 0;
-    for (i, &a) in areas.iter().enumerate() {
-        if a > areas.get(best).copied().unwrap_or(0) {
-            best = i;
-        }
+    let present = (0..areas.len()).filter(|&i| areas[i] > 0);
+    if blend {
+        present.take(crate::composite::PLANES).collect()
+    } else {
+        // Ties keep the earlier plane.
+        present.rev().max_by_key(|&i| areas[i]).into_iter().collect()
     }
-    best
 }
 
-/// Shows the first resource of one plane in our window (the largest
-/// plane unless `VICTORY_PRESENT_PLANE` picks another).
+/// Shows the planes' first resources in our window, blended as the
+/// console's display blends them ([`crate::composite`]).
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// shortcut: the sources are expected in the common state.
 extern "system" fn present(
     _: This,
     planes: u32,
@@ -623,9 +855,24 @@ extern "system" fn present(
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
     pump_held(Why::Present);
+    // `VICTORY_RETIRE_LATE`: what ran is shown once it has retired.
+    #[cfg(windows)]
+    if crate::host::retires_late()
+        && let Some(host) = crate::host::host()
+    {
+        host.wait_retired();
+    }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
     account_frame(frame);
+    #[cfg(windows)]
+    tracing::info!(
+        target: "victory_gpu::dropframe",
+        frame,
+        dropped_total = crate::draw::dropped_total(),
+        drawn_total = crate::draw::drawn(),
+        "dropframe"
+    );
     #[cfg(windows)]
     crate::shadow::trim_pool();
     #[cfg(feature = "diagnostics")]
@@ -656,6 +903,17 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
+            // test in the pixel programs translated so far.
+            let [given, off, exports] = victory_shader::emit::early_depth_counts();
+            if given + off + exports > 0 {
+                tracing::info!(
+                    given,
+                    off,
+                    exports,
+                    "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
+                );
+            }
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -666,40 +924,48 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    let found = plane_resources(planes, plane_parameters);
-    #[cfg(windows)]
-    let shown = shown_plane(&found);
-    #[cfg(windows)]
-    log_planes(frame, planes, &found, shown);
-    #[cfg(windows)]
-    if let Some(&resource) = found.get(shown).and_then(|p| p.first())
-        && let Some(texture) = crate::resource::host_resource(resource)
-        && let Some(host) = crate::host::host()
     {
-
-        const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        // The other plane's first resource, blended over the picture when
-        // `VICTORY_PRESENT_COMPOSITE=1` (#15: a 1080p overlay on Series S).
-        let other = (found.len() == 2)
-            .then(|| found[1 - shown].first().copied())
-            .flatten()
-            .filter(|&o| o != resource && crate::composite::wanted())
-            .and_then(|o| Some((o, crate::resource::host_resource(o)?)));
-        let overlay_state = other.as_ref().map(|(o, _)| {
-            crate::resource::host_transition(*o, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before)
-        });
-        let overlay = other.as_ref().zip(overlay_state).map(|((_, t), s)| (t, s));
-        let shown = host.present(&texture, state, overlay, frame);
-        if let Some(((o, _), s)) = other.as_ref().zip(overlay_state) {
-            crate::resource::host_transition(*o, s);
+        let found = find_planes(planes, plane_parameters);
+        let shown = shown_planes(&found);
+        log_planes(frame, planes, &found, &shown);
+        if let Some(host) = crate::host::host() {
+            const COPY_SOURCE: u32 = 0x800;
+            // Each plane to be shown, tracked as a copy source meanwhile.
+            // The texture itself stays in the state it was in until the
+            // presenter's list moves it (and back), so that state goes along.
+            let mut sources = Vec::new();
+            let mut moved: Vec<(This, u32)> = Vec::new();
+            for plane in shown.iter().filter_map(|&i| found.get(i)) {
+                let Some(&resource) = plane.resources.first() else { continue };
+                let Some(texture) = crate::resource::host_resource(resource) else { continue };
+                // A resource two planes name was moved for the first.
+                let state = match moved.iter().find(|m| m.0 == resource) {
+                    Some(&(_, state)) => state,
+                    None => {
+                        let state = crate::resource::host_transition(resource, COPY_SOURCE)
+                            .map_or(COPY_SOURCE, |(_, before)| before);
+                        moved.push((resource, state));
+                        state
+                    }
+                };
+                sources.push(crate::host::Shown {
+                    texture,
+                    state,
+                    source: plane.source,
+                    destination: plane.destination,
+                });
+            }
+            let shown = host.present(&sources, frame);
+            for &(resource, state) in &moved {
+                crate::resource::host_transition(resource, state);
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some(&(resource, state)) = moved.last() {
+                blinks(frame, resource, state, shown);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = shown;
         }
-        crate::resource::host_transition(resource, state);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
@@ -878,32 +1144,52 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pump_on_retire_switch_and_trigger() {
+        use crate::drawcost::Experiment;
+        let parse = super::parse_pump_on_retire;
+        assert_eq!(parse(None), Experiment::Off, "off by default");
+        assert_eq!(parse(Some("0")), Experiment::Off);
+        assert_eq!(parse(Some("1")), Experiment::On);
+        assert_eq!(parse(Some("ab1")), Experiment::Stage(1));
+        assert!(!super::pumps_after_retire(false, false), "as before: only after a fence move");
+        assert!(super::pumps_after_retire(true, false));
+        assert!(super::pumps_after_retire(false, true));
+    }
+
     use super::*;
     use crate::object::slot;
 
-    /// Which plane gets shown: the one `VICTORY_PRESENT_PLANE` names when
-    /// it names one, else the plane whose first resource has the most
-    /// pixels. It only weighs the areas it is handed, so it runs on every
-    /// host.
+    /// Which planes get shown, bottom first: the one
+    /// `VICTORY_PRESENT_PLANE` names when it names one; else both when
+    /// blending; else the one with the most pixels. It only weighs the areas
+    /// it is handed, so it runs on every host.
+    #[cfg(windows)]
     #[test]
-    fn the_largest_plane_is_shown_unless_one_is_named() {
-        // Series S: a 1080p overlay, then the 4K picture.
+    fn both_planes_are_shown_unless_one_is_named_or_blending_is_off() {
+        // Series S: the 1080p world, then the 4K interface.
         let series_s = [1920 * 1080, 3840 * 2160];
-        assert_eq!(pick_plane(None, &series_s), 1);
-        assert_eq!(pick_plane(Some(0), &series_s), 0);
-        // An override past the planes found falls back to the largest.
-        assert_eq!(pick_plane(Some(5), &series_s), 1);
-        // Series X: one plane. Ties and unknown sizes keep the first.
-        assert_eq!(pick_plane(None, &[3840 * 2160]), 0);
-        assert_eq!(pick_plane(None, &[0, 0]), 0);
-        assert_eq!(pick_plane(None, &[100, 100]), 0);
-        assert_eq!(pick_plane(None, &[]), 0);
+        assert_eq!(pick_planes(None, true, &series_s), [0, 1]);
+        assert_eq!(pick_planes(None, false, &series_s), [1]);
+        assert_eq!(pick_planes(Some(0), true, &series_s), [0]);
+        // An override past the planes found is as none.
+        assert_eq!(pick_planes(Some(5), true, &series_s), [0, 1]);
+        // A plane without a host texture is left out.
+        assert_eq!(pick_planes(None, true, &[0, 3840 * 2160]), [1]);
+        assert_eq!(pick_planes(None, true, &[1920 * 1080, 0]), [0]);
+        // Series X: one plane. Ties keep the first.
+        assert_eq!(pick_planes(None, true, &[3840 * 2160]), [0]);
+        assert_eq!(pick_planes(None, false, &[100, 100]), [0]);
+        assert_eq!(pick_planes(None, true, &[100, 100, 100]), [0, 1]);
+        assert!(pick_planes(None, true, &[0, 0]).is_empty());
+        assert!(pick_planes(None, false, &[]).is_empty());
     }
 
-    /// Two planes 64 bytes apart (as a longer plane description would
-    /// place them), each listing one of our textures, are both found; a
-    /// list naming something else is not taken for a plane. This reads
-    /// title memory through the host, so it runs where a host exists.
+    /// Two planes 64 bytes apart (a shorter description than the title's),
+    /// each listing one of our textures, are both found, with the rectangles
+    /// they point to; a list naming something else is not taken for a plane.
+    /// This reads title memory through the host, so it runs where a host
+    /// exists.
     #[cfg(windows)]
     #[test]
     fn planes_after_the_first_are_found_by_their_stride() {
@@ -920,19 +1206,25 @@ mod tests {
         };
         let (a, b) = (texture(), texture());
         let (list_a, list_b) = (Box::new([a]), Box::new([b]));
+        let source = Box::new([0i32, 0, 64, 32]);
+        let destination = Box::new([0.0f32, 0.0, 1.0, 0.5]);
         let mut planes = [0u64; 16];
         planes[0] = 7;
         planes[1] = 1;
         planes[2] = list_a.as_ptr() as u64;
+        planes[3] = source.as_ptr() as u64;
+        planes[4] = destination.as_ptr() as u64;
+        planes[5] = 12;
         planes[8] = 7;
         planes[9] = 1;
         planes[10] = list_b.as_ptr() as u64;
-        let found = plane_resources(2, planes.as_ptr().cast());
-        assert_eq!(found, vec![vec![a], vec![b]]);
+        let first = Found { resources: vec![a], source: Some(*source), destination: Some(*destination), color_space: 12 };
+        let second = Found { resources: vec![b], ..Found::default() };
+        assert_eq!(find_planes(2, planes.as_ptr().cast()), [first.clone(), second]);
         // The second plane names a list of something that is not ours.
         let bogus = Box::new([planes.as_ptr() as This]);
         planes[10] = bogus.as_ptr() as u64;
-        assert_eq!(plane_resources(2, planes.as_ptr().cast()), vec![vec![a]]);
+        assert_eq!(find_planes(2, planes.as_ptr().cast()), [first]);
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.

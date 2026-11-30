@@ -160,6 +160,18 @@
 //!   bits 0-13 and 14-29), first and last level (dword 3 bits 12-15, 16-19)
 //!   and type (bits 28-31) with an identity swizzle; zeros for anything
 //!   else.
+//! * **Descriptors read as data** (with [`Options::descriptor_as_data`],
+//!   added 2026-11-27 from ScarlettMac 4921b7e6): a program that reads a
+//!   descriptor's dwords as numbers and never as a resource is refused
+//!   where a dword has no value (the console compiler reads a buffer's size
+//!   out of its V#). With the option the host's table above also holds a
+//!   buffer's dword 2, the view's record count (bytes for a raw view,
+//!   records for a structured one), filled from the view the slot holds,
+//!   and a scalar load through a root descriptor's address reads the
+//!   resource's own memory through the title memory page table ("Title
+//!   memory"), as the console's load does. A buffer's dword 3 and an image's
+//!   dwords 4-7 have no host value: a program that reads one is still
+//!   refused, rather than given a made-up one.
 //! * **Write marks** ([`HostShader::view_marks`], with
 //!   [`Options::view_marks`]; added 2026-11-25): every store or atomic
 //!   through an unordered buffer view from the heap (tables, the heap
@@ -242,9 +254,17 @@ mod census_tests;
 mod bvh_tests;
 mod container;
 #[cfg(all(test, windows))]
+mod corpus_tests;
+#[cfg(test)]
+mod sink_census_tests;
+#[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
+#[cfg(test)]
+mod descriptor_as_data_tests;
+#[cfg(test)]
+mod descriptor_as_data_census_tests;
 #[cfg(all(test, windows))]
 mod flow_tests;
 #[cfg(all(test, windows))]
@@ -253,9 +273,23 @@ mod halves_tests;
 pub mod host;
 #[cfg(all(test, windows))]
 mod image_store_tests;
+#[cfg(test)]
+mod class_programs;
+#[cfg(all(test, windows))]
+mod lockstep_tests;
+#[cfg(test)]
+mod wave_model;
 mod lower;
+mod mesh_link;
+mod metal_log;
 #[cfg(test)]
 mod mark_tests;
+#[cfg(test)]
+mod mask_scc_tests;
+#[cfg(test)]
+mod uav_size_tests;
+#[cfg(test)]
+mod f64_tests;
 mod deltas;
 mod rect;
 pub use container::sign as sign_container;
@@ -279,13 +313,18 @@ pub mod validator;
 mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
+mod walk;
 mod wave;
+mod wave32;
+#[cfg(test)]
+mod wave32_tests;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+pub use wave32::{Form, Mode, Rung, Wave32};
 pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
@@ -316,6 +355,131 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+/// `VICTORY_MASK_JOIN_FIX` (on by default; `0` off): the lane-mask join
+/// fixes (`structure`). The value is part of the translation, so the shader
+/// cache must key on it (`victory-gpu`'s does).
+pub fn mask_join_fix() -> bool {
+    crate::structure::mask_join_fix_enabled()
+}
+
+/// `VICTORY_GUARD_SINK=1` (off by default): one guard select for a run of
+/// guarded writes, not one each (`bitcode::sink`, from ScarlettPort's
+/// `SCARLETT_GUARD_SINK`, on by default there since its 0.5.0). Exact; it
+/// changes the code of programs whose console code narrows EXEC without a
+/// branch, so the shader cache keys on it while it is on (`victory-gpu`'s
+/// does), and a first run with it translates those programs anew.
+pub fn guard_sink() -> bool {
+    #[cfg(test)]
+    if let Some(on) = GUARD_SINK_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_SINK").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`guard_sink`] for this test thread (unset: the variable's).
+    pub(crate) static GUARD_SINK_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// With [`guard_sink`] on, this test thread's modules: sunk, of them
+    /// changed, live instructions before and after, live selects before and
+    /// after (`sink_census_tests`).
+    pub(crate) static SINK_COUNTS: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+}
+
+/// `VICTORY_F64_INT_LOWER` (on by default; `0` off): the 64-bit float
+/// operations lowered to integer arithmetic (`lower::f64_sum`). The value is
+/// part of the translation, so the shader cache must key on it
+/// (`victory-gpu`'s does).
+pub fn f64_int_lower() -> bool {
+    lower::f64_int_lower_enabled()
+}
+
+/// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
+/// depth and stencil tests (and the depth write) run before the program, as
+/// HLSL's `[earlydepthstencil]` asks.
+pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE and
+/// STENCIL_OP_VAL_EXPORT_ENABLE: the program writes depth or stencil.
+const DEPTH_STENCIL_EXPORT: u32 = 0b111;
+
+#[cfg(test)]
+thread_local! {
+    /// [`early_depth`] for the tests of one thread.
+    static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_EARLY_DEPTH=1` (off by default): a pixel program whose console
+/// code tests depth and stencil before it runs ([`DEPTH_BEFORE_SHADER`])
+/// gets D3D12's early depth-stencil test too (DXIL's ForceEarlyDepthStencil,
+/// which D3DMetal makes Metal's early fragment tests). Without it the host
+/// tests after the program wherever the program writes unordered views or
+/// discards, and its writes to unordered views land for pixels the depth
+/// test then rejects.
+///
+/// Ported from readmet3xt-lab/foxhound 41b4a05 (trustno1-coder/VIctory-NVIDIA
+/// carries it too). There the title's transparent pass (glass, pixel
+/// programs such as 629743ca412296d4, `DB_SHADER_CONTROL` 0x1450) keeps its
+/// nearest depth and motion with 64-bit atomics in a texture a later
+/// full-screen draw writes into the scene depth and motion vectors: glass
+/// behind a character took the character's place there, and the heat-haze
+/// and in-scattering pass (731a39171b568298), which picks its effect by each
+/// pixel's distance, worked on character outlines.
+///
+/// Programs that set the flag on their own (read-mark-only opaque programs,
+/// `lower`) keep it either way. The value is part of the translation, so
+/// the shader cache keys on it while it is on (`victory-gpu`'s does).
+pub fn early_depth() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+}
+
+/// What a pixel program gets of its console code's early depth test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyDepth {
+    /// The console tests after the program (or it is no pixel program).
+    NotAsked,
+    /// D3D12's early test ([`early_depth`] on).
+    Given,
+    /// The late test: [`early_depth`] is off.
+    Off,
+    /// The late test: the program writes depth or stencil, which the early
+    /// test would not take.
+    Exports,
+}
+
+/// [`EarlyDepth`] of a pixel program with `db_shader_control` and these
+/// outputs, with [`early_depth`] `on`. Pure, for testing.
+pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigElement], on: bool) -> EarlyDepth {
+    if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
+        EarlyDepth::NotAsked
+    } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
+        // SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_StencilRef.
+        || outputs.iter().any(|o| (17..=20).contains(&o.kind))
+    {
+        EarlyDepth::Exports
+    } else if on {
+        EarlyDepth::Given
+    } else {
+        EarlyDepth::Off
+    }
+}
+
+static EARLY_DEPTH_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Pixel programs translated since the start whose console code tests depth
+/// before them ([`early_depth`]): given D3D12's early test, left with the
+/// late one because the switch is off, left with it because they write
+/// depth or stencil. (Translations served from the shader cache are not
+/// counted: a first run with the switch on translates every program anew.)
+pub fn early_depth_counts() -> [u64; 3] {
+    EARLY_DEPTH_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// `VICTORY_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -461,7 +625,54 @@ pub struct Options {
     /// than 32 lanes gets group barriers where its lanes read LDS other
     /// lanes may have written, which the console's lockstep made safe.
     pub narrow_waves: bool,
+    /// Every ray misses: `image_bvh*_intersect_ray` reads no node and
+    /// answers what it answers for a miss of the node's kind, a triangle
+    /// (types 0-3) `(+inf, 1, 0, 0)` and anything else four absent children
+    /// (`0xffffffff`), so a traversal ends at its root. Shadow rays then
+    /// find no occluder and reflection and probe rays reach the sky. The
+    /// translation differs, so the shader cache keys on it.
+    pub rt_miss: bool,
+    /// With `host_wave32`: a compute program of one console wave a group
+    /// that the per-lane halves refuse is translated in lockstep, every
+    /// branch on a mask taken by the whole console wave
+    /// (`structure::lockstep`, `lower::halves`). The translation differs,
+    /// so the shader cache keys on it.
+    pub lockstep: bool,
+    /// With `host_wave32`: a wave64 compute program that the per-lane halves
+    /// refuse is lowered again through the ladder of other forms ([`Wave32`],
+    /// `wave32`), instead of in lockstep: with this on, `lockstep` does
+    /// nothing. The translation differs, so the shader cache keys on it.
+    pub wave32: Wave32,
+    /// Size queries (`getDimensions`) on writable images ask for level 0
+    /// instead of an undefined level (`VICTORY_UAV_SIZE_LEVEL0`). D3DMetal
+    /// answers an undefined level with 0 x 0, breaking shadow min/max
+    /// (`07f451a14b13fecb`). Off by default; keyed in the shader cache.
+    pub uav_size_level0: bool,
+    /// With `host_wave32`: walk `s_cbranch_execz` skips around cross-half
+    /// hand-overs so every lane reaches the exchange barrier, if that makes
+    /// every cross-half read exact (`VICTORY_HALVES_WALK=1`; `walk`). Off by
+    /// default; keyed in the shader cache.
+    pub halves_walk: bool,
+    /// With `host_wave32`: answer unexchangeable cross-half reads from the
+    /// reader's own 32-lane half instead of refusing (`VICTORY_HALVES_LOCAL=1`;
+    /// approximate). Off by default; keyed in the shader cache.
+    pub halves_local: bool,
+    /// With `host_wave32`: allow 33..=64-thread wave64 groups with unsynced
+    /// LDS (`VICTORY_HALVES_SHARED_LDS=1`; approximate). Off by default;
+    /// keyed in the shader cache.
+    pub halves_shared_lds: bool,
+    /// A descriptor's dwords the program only reads as numbers come from
+    /// the descriptor's source instead of stopping it at the first dword
+    /// the source cannot answer (`lower::mac`, "Descriptor dwords read as
+    /// data"; from ScarlettMac 4921b7e6 by way of halfwave50 e6b84a0): a
+    /// buffer's record count from the host's view of the slot, and the
+    /// resource itself for a scalar load through a root descriptor. Off, a
+    /// program that reads a buffer's dword 2 is refused. The shader cache
+    /// keys on it (`VICTORY_DESCRIPTOR_AS_DATA=1`). Mac.
+    pub descriptor_as_data: bool,
 }
+
+pub use metal_log::{HostLog, metal_mesh_refusal};
 
 /// Metal's limit on a mesh shader's outputs per thread group, in bytes
 /// (#132): D3DMetal makes such a pipeline, then marks it a no-op, so its
@@ -547,6 +758,78 @@ pub fn mesh_outputs(dxil: &[u8]) -> Option<MeshOutputs> {
         vertex_components: components(FourCC::OSG1)?,
         primitive_components: components(FourCC::PSG1)?,
     })
+}
+
+/// The size D3DMetal counts for a mesh shader's outputs per thread group,
+/// the figure of its "Total mesh size (N) exceeds the maximum" refusal.
+/// Each vertex is laid out with every value aligned to its own size: each
+/// clip or cull distance once for the rasterizer, the position, then every
+/// other signature element. Clip and cull distances are among those too, so
+/// they count twice whether or not the pixel shader reads them. 16-bit
+/// elements take 2 bytes per component. The larger of this and the packed
+/// count ([`MeshOutputs::bytes`], which exhausts Metal's mesh output memory)
+/// is returned.
+pub fn metal_mesh_output_bytes(dxil: &[u8]) -> Option<u32> {
+    let outputs = mesh_outputs(dxil)?;
+    let container = Container::parse(dxil).ok()?;
+    fn layout(sizes: impl Iterator<Item = (u32, u32)>) -> u32 {
+        sizes
+            .filter(|&(size, _)| size > 0)
+            .fold(0u32, |end, (size, align)| end.next_multiple_of(align) + size)
+    }
+    let vertex = signature_sizes(&container, FourCC::OSG1)?;
+    let distances: u32 = vertex
+        .iter()
+        .filter(|e| matches!(e.kind, 2 | 3))
+        .map(|e| e.count)
+        .sum();
+    let natural = |e: &SignatureSize| (e.width * e.count, e.width * e.count);
+    let vertex_bytes = layout(
+        std::iter::repeat_n((4, 4), distances as usize)
+            .chain([(16, 16)])
+            // Kind 1: the position, above.
+            .chain(vertex.iter().filter(|e| e.kind != 1).map(natural)),
+    );
+    let primitive_bytes = layout(
+        signature_sizes(&container, FourCC::PSG1)?
+            .iter()
+            .map(natural),
+    );
+    let aligned = outputs.vertices * vertex_bytes + outputs.primitives * primitive_bytes;
+    // The packed count takes 4 bytes a component; 16-bit ones take 2.
+    let halves: u32 = vertex.iter().filter(|e| e.width == 2).map(|e| e.count).sum();
+    Some(aligned.max(outputs.bytes() - 2 * halves * outputs.vertices))
+}
+
+/// One signature element as [`metal_mesh_output_bytes`] counts it.
+struct SignatureSize {
+    /// `D3D_NAME` system value (0 arbitrary).
+    kind: u32,
+    count: u32,
+    /// Bytes per component.
+    width: u32,
+}
+
+fn signature_sizes(container: &Container<'_>, fourcc: FourCC) -> Option<Vec<SignatureSize>> {
+    use crate::dxbc::u32_at;
+    let Some(part) = container.part(fourcc) else {
+        return Some(Vec::new());
+    };
+    let count = u32_at(part.data, 0).ok()? as usize;
+    let base = u32_at(part.data, 4).ok()? as usize;
+    (0..count)
+        .map(|i| {
+            let at = base + 32 * i;
+            let kind = u32_at(part.data, at + 12).ok()?;
+            // Component types 4-6: 16-bit unsigned, signed and float.
+            let width = match u32_at(part.data, at + 16).ok()? {
+                4..=6 => 2,
+                _ => 4,
+            };
+            let count = part.data.get(at + 24)?.count_ones();
+            Some(SignatureSize { kind, count, width })
+        })
+        .collect()
 }
 
 struct Prepared<'a> {
@@ -651,9 +934,11 @@ pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, 
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (or
-/// `None` for depth-only draws), pruning arbitrary mesh outputs the pixel
-/// shader never reads so the mesh shader fits within [`METAL_MESH_OUTPUT_BYTES`]
-/// (32 KiB) while keeping both stages' signatures linked for D3D12.
+/// `None` for depth-only draws). Prune unused mesh outputs first, then pack
+/// live channels across rows if the payload still exceeds
+/// [`METAL_MESH_OUTPUT_BYTES`], then narrow vertex colours to 16 bits, one
+/// element at a time, until it fits. Both stages use the same packed
+/// semantics.
 pub fn translate_linked(
     mesh: &[u8],
     pixel: Option<&[u8]>,
@@ -668,23 +953,9 @@ pub fn translate_linked(
         io: &mp.io,
         res: &mp.res,
     };
-    let emit_mesh = |reads: &lower::KeptOutputs| {
-        let linked = emit_pruned(&ms_in, options, Some(reads))?;
-        let bytes = mesh_outputs(&linked.dxil)
-            .ok_or(ShaderError::Malformed(
-                "linked shader has no mesh output declaration",
-            ))?
-            .bytes();
-        if bytes > METAL_MESH_OUTPUT_BYTES {
-            return Err(ShaderError::Unsupported {
-                offset: 0,
-                what: "mesh outputs required by the next stage exceed 32 KiB",
-            });
-        }
-        Ok(linked)
-    };
     let Some(ps_bytes) = pixel else {
-        return Ok((emit_mesh(&lower::KeptOutputs::new())?, None));
+        let linked = emit_pruned(&ms_in, options, Some(&lower::KeptOutputs::new()))?;
+        return Ok((check_link_budget(linked)?, None));
     };
     let pp = prepare(ps_bytes)?;
     if pp.native.stage != HwStage::Ps {
@@ -702,9 +973,52 @@ pub fn translate_linked(
     };
     let full_ps = emit_pruned(&ps_in, options, None)?;
     let reads = pixel_input_reads(&full_ps.dxil)?;
-    let linked_ms = emit_mesh(&reads)?;
-    let linked_ps = emit_pruned(&ps_in, options, Some(&reads))?;
-    Ok((linked_ms, Some(linked_ps)))
+    let linked_ms = emit_pruned(&ms_in, options, Some(&reads))?;
+    if linked_mesh_bytes(&linked_ms)? <= METAL_MESH_OUTPUT_BYTES {
+        let linked_ps = emit_pruned(&ps_in, options, Some(&reads))?;
+        return Ok((linked_ms, Some(linked_ps)));
+    }
+    let (mesh, pixel) = emit_repacked(&ms_in, &ps_in, options, &reads)?;
+    Ok((mesh, Some(pixel)))
+}
+
+fn linked_mesh_bytes(shader: &HostShader) -> Result<u32, ShaderError> {
+    metal_mesh_output_bytes(&shader.dxil).ok_or(ShaderError::Malformed(
+        "linked shader has no mesh output declaration",
+    ))
+}
+
+fn check_link_budget(shader: HostShader) -> Result<HostShader, ShaderError> {
+    if linked_mesh_bytes(&shader)? > METAL_MESH_OUTPUT_BYTES {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "mesh outputs required by the next stage exceed 32 KiB",
+        });
+    }
+    Ok(shader)
+}
+
+fn emit_repacked(
+    mesh: &EmitInput<'_>,
+    pixel: &EmitInput<'_>,
+    options: Options,
+    reads: &lower::KeptOutputs,
+) -> Result<(HostShader, HostShader), ShaderError> {
+    // Full precision first; packing changes the lowered modules, so each
+    // further narrowed element starts from a fresh lowering.
+    let mut narrow = 0;
+    loop {
+        let mut ms = lower_emission(mesh, options, Some(reads), |shader| shader)?;
+        let mut ps = lower_emission(pixel, options, Some(reads), |shader| shader)?;
+        let candidates = mesh_link::pack(&mut ms.dxil, &mut ps.dxil, narrow)?;
+        let ms = host_shader(mesh.native.stage, ms, shader::Shader::finish);
+        if linked_mesh_bytes(&ms)? > METAL_MESH_OUTPUT_BYTES && narrow < candidates {
+            narrow += 1;
+            continue;
+        }
+        let ps = host_shader(pixel.native.stage, ps, shader::Shader::finish);
+        return Ok((check_link_budget(ms)?, ps));
+    }
 }
 
 struct EmitInput<'a> {
@@ -752,11 +1066,141 @@ pub fn emit_with(
     )
 }
 
+/// [`translate_with`] in the per-lane form alone, without the lockstep one:
+/// what tests tell the two apart by.
+#[cfg(all(test, windows))]
+fn translate_per_lane(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
+    PER_LANE_ONLY.set(true);
+    let r = translate_with(container, options);
+    PER_LANE_ONLY.set(false);
+    r
+}
+
+#[cfg(all(test, windows))]
+thread_local! {
+    static PER_LANE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `e` is a refusal of the 32-lane halves that lowering in lockstep
+/// may lift: a compute program translated for such a host, whose group is one
+/// console wave ([`lower::lockstep_eligible`]).
+fn lockstep_may_help(
+    e: &ShaderError,
+    native: &NativeProgram,
+    p: &ir::Program,
+    options: Options,
+) -> bool {
+    #[cfg(all(test, windows))]
+    if PER_LANE_ONLY.get() {
+        return false;
+    }
+    let ShaderError::Unsupported { what, .. } = e else {
+        return false;
+    };
+    let halves = what.contains("32-lane halves")
+        || what.contains("lane mask read as data")
+        || what.contains("LDS one console wave64");
+    let crate::native::StageIo::Cs(cs) = &native.io else {
+        return false;
+    };
+    // Never beside the ladder (`Options::wave32`).
+    halves
+        && options.host_wave32
+        && options.lockstep
+        && options.wave32 == Wave32::Off
+        && lower::lockstep_eligible(p, cs.threads)
+}
+
+/// [`translate_with`], and which rung of the ladder made the translation
+/// ([`Options::wave32`]), if one did.
+pub fn translate_with_rung(
+    container: &[u8],
+    options: Options,
+) -> (Result<HostShader, ShaderError>, Option<Rung>) {
+    wave32::take();
+    let r = translate_with(container, options);
+    let rung = wave32::take();
+    (r, rung)
+}
+
+/// What the lowering is given from the container beside the program's own
+/// parts.
+struct Signatures {
+    inputs: Vec<container::SigElement>,
+    outputs: Vec<container::SigElement>,
+    prims: Vec<container::SigElement>,
+    mesh_stride: u32,
+}
+
+/// The lowering's input: the program `p` of `native` in the form `st`, `io`
+/// and `res` describe.
+fn parts<'a>(
+    native: &'a NativeProgram,
+    p: &'a ir::Program,
+    st: &'a structure::Structured,
+    io: &'a io::Io,
+    res: &'a resource::Resources,
+    signatures: &Signatures,
+    options: Options,
+) -> lower::Parts<'a> {
+    lower::Parts {
+        native,
+        p,
+        st,
+        io,
+        res,
+        inputs: signatures.inputs.clone(),
+        outputs: signatures.outputs.clone(),
+        prims: signatures.prims.clone(),
+        mesh_stride: signatures.mesh_stride,
+        mac: lower::Mac {
+            uav_level0: options.uav_size_level0,
+            walk: options.halves_walk,
+            halves_local: options.halves_local,
+            halves_shared_lds: options.halves_shared_lds,
+            descriptor_as_data: options.descriptor_as_data,
+        },
+        view_marks: options.view_marks,
+        atomic_locks: options.atomic_locks,
+        atomic_lock_rounds: options.atomic_lock_rounds,
+        atomic_umax: options.atomic_umax,
+        bias_as_gradients: options.bias_as_gradients,
+        host_wave32: options.host_wave32,
+        narrow_waves: options.narrow_waves,
+        rt_miss: options.rt_miss,
+    }
+}
+
 fn emit_pruned(
     input: &EmitInput<'_>,
     options: Options,
     keep: Option<&lower::KeptOutputs>,
 ) -> Result<HostShader, ShaderError> {
+    // Mac (`Options::halves_walk`): walk skips around cross-half hand-overs
+    // where that makes every cross-half read exact.
+    if keep.is_none()
+        && let Some(exact) = walk::exact(input, options)
+    {
+        return Ok(exact);
+    }
+    emit_form(input, options, keep)
+}
+
+fn emit_form(
+    input: &EmitInput<'_>,
+    options: Options,
+    keep: Option<&lower::KeptOutputs>,
+) -> Result<HostShader, ShaderError> {
+    let lowered = lower_emission(input, options, keep, shader::Shader::finish)?;
+    Ok(host_shader(input.native.stage, lowered, |dxil| dxil))
+}
+
+fn lower_emission<T>(
+    input: &EmitInput<'_>,
+    options: Options,
+    keep: Option<&lower::KeptOutputs>,
+    finish: impl Fn(shader::Shader) -> T,
+) -> Result<lower::Lowered<T>, ShaderError> {
     let EmitInput {
         c,
         native,
@@ -824,38 +1268,77 @@ fn emit_pruned(
         }
         _ => 0,
     };
-    let parts = |st, res| lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs: inputs.clone(),
-        outputs: outputs.clone(),
-        prims: prims.clone(),
+    let signatures = Signatures {
+        inputs,
+        outputs,
+        prims,
         mesh_stride,
-        view_marks: options.view_marks,
-        atomic_locks: options.atomic_locks,
-        atomic_lock_rounds: options.atomic_lock_rounds,
-        atomic_umax: options.atomic_umax,
-        bias_as_gradients: options.bias_as_gradients,
-        host_wave32: options.host_wave32,
-        narrow_waves: options.narrow_waves,
     };
-    let l = match lower::lower_pruned(&parts(st, res), keep) {
+    let parts = |st, res| parts(native, p, st, io, res, &signatures, options);
+    // (`VICTORY_EARLY_DEPTH`, as `lower` decides it; counted for a program
+    // that translates)
+    let early = match &native.io {
+        crate::native::StageIo::Ps { db_shader_control, .. } => {
+            early_depth_of(*db_shader_control, &signatures.outputs, early_depth())
+        }
+        _ => EarlyDepth::NotAsked,
+    };
+    let lowered = match lower::lower_pruned(&parts(st, res), keep, &finish) {
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
         // program kills them as the console does (`structure::killing`).
         Err(_) if !st.discards.is_empty() => {
             let st = structure::killing(p)?;
             let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-            lower::lower_pruned(&parts(&st, &res), keep)?
+            lower::lower_pruned(&parts(&st, &res), keep, &finish)
         }
-        l => l?,
+        // A wave64 program in 32-lane halves refused for its waves: the other
+        // forms of the ladder (`wave32`), if asked for.
+        Err(e) if wave32::may_help(&e, native, options) => {
+            let base = wave32::Base {
+                native,
+                p,
+                st,
+                io,
+                res,
+            };
+            match wave32::ladder(base, &signatures, options, keep, &finish) {
+                Some((lowered, _)) => Ok(lowered),
+                None => Err(e),
+            }
+        }
+        // A wave64 program in 32-lane halves whose per-lane form splits the
+        // halves where they must pass each other values: run it in lockstep
+        // (`structure::lockstep`) where its group allows.
+        Err(e) if lockstep_may_help(&e, native, p, options) => {
+            let st = structure::lockstep(p)?;
+            let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            lower::lower_pruned(&parts(&st, &res), keep, &finish)
+        }
+        l => l,
     };
-    Ok(HostShader {
-        stage: native.stage,
-        dxil: l.dxil,
+    let counted = match early {
+        EarlyDepth::NotAsked => None,
+        EarlyDepth::Given => Some(0),
+        EarlyDepth::Off => Some(1),
+        EarlyDepth::Exports => Some(2),
+    };
+    if lowered.is_ok()
+        && let Some(n) = counted
+    {
+        EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    lowered
+}
+
+fn host_shader<T>(
+    stage: HwStage,
+    l: lower::Lowered<T>,
+    finish: impl FnOnce(T) -> Vec<u8>,
+) -> HostShader {
+    HostShader {
+        stage,
+        dxil: finish(l.dxil),
         user_data: l.user_data,
         static_samplers: l
             .samplers
@@ -880,7 +1363,7 @@ fn emit_pruned(
         heap: l.heap,
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
-    })
+    }
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -980,6 +1463,41 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    /// Which pixel programs keep the console's early depth test
+    /// (`VICTORY_EARLY_DEPTH`): those whose `DB_SHADER_CONTROL` asks for it
+    /// and that write neither depth nor stencil, with the switch on.
+    #[test]
+    fn early_depth_is_given_where_the_console_tests_before_the_program() {
+        use super::{EarlyDepth, early_depth_of};
+        let el = |kind| super::container::SigElement {
+            name: "X".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let target = [el(16)];
+        // The title's transparent pass (foxhound 41b4a05): early Z then late
+        // Z, kill, run for no-op colour writes, depth before the program.
+        let glass = 0x1450;
+        assert_eq!(early_depth_of(glass, &target, true), EarlyDepth::Given);
+        assert_eq!(early_depth_of(glass, &target, false), EarlyDepth::Off);
+        // Early Z then late Z alone is the hardware's choice, not the title's.
+        assert_eq!(early_depth_of(0x50, &target, true), EarlyDepth::NotAsked);
+        assert_eq!(early_depth_of(0, &target, true), EarlyDepth::NotAsked);
+        // A depth or stencil export keeps the late test.
+        assert_eq!(early_depth_of(glass | 1, &target, true), EarlyDepth::Exports);
+        assert_eq!(early_depth_of(glass | 4, &target, true), EarlyDepth::Exports);
+        for kind in 17..=20 {
+            assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true), EarlyDepth::Exports);
+        }
+    }
 
     #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {
@@ -2141,6 +2659,15 @@ mod tests {
         assert_eq!(mesh_outputs(&constant_color()), None);
     }
 
+    #[test]
+    fn metal_mesh_budget_counts_alignment_padding() {
+        let rows: [&[u8]; 12] = [&[1, 3]; 12];
+        let ms = shaped_mesh(128, 128, &rows, 0).unwrap();
+        assert_eq!(mesh_outputs(&ms.dxil).unwrap().bytes(), 26_624);
+        assert_eq!(metal_mesh_output_bytes(&ms.dxil), Some(38_400));
+        assert_eq!(metal_mesh_output_bytes(&[]), None);
+    }
+
     /// Mesh shaders whose outputs fill Metal's limit exactly still draw on
     /// the hardware device, as do rows only partly filled whose components
     /// fit (one row or component more, D3DMetal marks the pipeline a no-op
@@ -2967,6 +3494,23 @@ mod tests {
         assert_eq!(mesh_bytes(&linked_ms.dxil), Some(8 * 4 * 128));
         assert!(!linked_ps.dxil.is_empty());
 
+        // Exercise the same lowered input loads and output stores through
+        // the fallback. Its signature shares a row between TEXCOORD0 and 15.
+        let (repacked_ms, repacked_ps) =
+            emit_repacked(&ms_in, &ps_in, Options::default(), &reads).unwrap();
+        assert_eq!(
+            metal_mesh_output_bytes(&repacked_ms.dxil),
+            Some(8 * 4 * 128)
+        );
+        let c = Container::parse(&repacked_ps.dxil).unwrap();
+        let sig = signature(c.part(FourCC::ISG1).unwrap().data).unwrap();
+        let scalars: Vec<_> = sig.iter().filter(|e| e.kind == 0).collect();
+        assert_eq!(scalars.len(), 4);
+        for (col, scalar) in (0..4).zip(scalars) {
+            assert_eq!((scalar.row, scalar.col, scalar.cols), (Some(1), col, 1));
+        }
+
+
         #[cfg(windows)]
         {
             if let Ok(mut v) = super::validator::Validator::load(
@@ -2975,6 +3519,8 @@ mod tests {
                 v.validate(&mut depth_ms.dxil.clone()).unwrap();
                 v.validate(&mut linked_ms.dxil.clone()).unwrap();
                 v.validate(&mut linked_ps.dxil.clone()).unwrap();
+                v.validate(&mut repacked_ms.dxil.clone()).unwrap();
+                v.validate(&mut repacked_ps.dxil.clone()).unwrap();
             }
             use super::host::{Draw, Host, Root};
             use windows::Win32::Graphics::Direct3D12::{
@@ -3005,38 +3551,40 @@ mod tests {
                     eprintln!("no mesh shaders on the {label} device; skipped");
                     continue;
                 }
-                let root = host
-                    .root_signature_for(&[
-                        (&linked_ms, D3D12_SHADER_VISIBILITY_MESH),
-                        (&linked_ps, D3D12_SHADER_VISIBILITY_PIXEL),
-                    ])
-                    .unwrap();
-                let pso = host
-                    .mesh_pipeline_with(&root, &linked_ms.dxil, &linked_ps.dxil)
-                    .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
-                let texels = host
-                    .draw(
-                        &root,
-                        &pso,
-                        &Draw {
-                            roots: vec![
-                                (0, Root::Constants(vec![0])),
-                                (1, Root::Constants(vec![0])),
-                            ],
-                            textures: &[],
-                            samplers: &[],
-                            vertices: &[],
-                            stride: 0,
-                            size: (16, 16),
-                            mesh_groups: 1,
-                        },
-                    )
-                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
-                assert!(
-                    texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
-                    "{label}: unexpected pixel {:?}",
-                    texels.first()
-                );
+                for (ms, ps) in [(&linked_ms, &linked_ps), (&repacked_ms, &repacked_ps)] {
+                    let root = host
+                        .root_signature_for(&[
+                            (ms, D3D12_SHADER_VISIBILITY_MESH),
+                            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                        ])
+                        .unwrap();
+                    let pso = host
+                        .mesh_pipeline_with(&root, &ms.dxil, &ps.dxil)
+                        .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
+                    let texels = host
+                        .draw(
+                            &root,
+                            &pso,
+                            &Draw {
+                                roots: vec![
+                                    (0, Root::Constants(vec![0])),
+                                    (1, Root::Constants(vec![0])),
+                                ],
+                                textures: &[],
+                                samplers: &[],
+                                vertices: &[],
+                                stride: 0,
+                                size: (16, 16),
+                                mesh_groups: 1,
+                            },
+                        )
+                        .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                    assert!(
+                        texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
+                        "{label}: unexpected pixel {:?}",
+                        texels.first()
+                    );
+                }
             }
         }
     }

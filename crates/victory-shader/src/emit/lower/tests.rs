@@ -82,7 +82,9 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })
     .map(|_| ())
 }
@@ -139,7 +141,9 @@ fn lower_wave(
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })
 }
 
@@ -423,7 +427,9 @@ fn perm_features(selector: u32) -> u64 {
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })
     .unwrap();
 
@@ -1345,7 +1351,9 @@ fn wave64(words: &[u32]) -> ir::Program {
 /// [`super::split_wave_barriers`] of a program.
 fn barriers_at(p: &ir::Program) -> Option<Vec<(usize, usize)>> {
     let st = structure::structure(p).unwrap();
-    let mut at: Vec<_> = super::split_wave_barriers(p, &st)?.into_iter().collect();
+    let mut at: Vec<_> = super::split_wave_barriers(p, &st, false, None)?
+        .into_iter()
+        .collect();
     at.sort_unstable();
     Some(at)
 }
@@ -1390,8 +1398,10 @@ fn lowered(words: &[u32], lanes: u32, narrow_waves: bool) -> super::Lowered {
         atomic_umax: false,
         bias_as_gradients: false,
         narrow_waves,
+        rt_miss: false,
         host_wave32: false,
         view_marks: false,
+        mac: Default::default(),
     })
     .expect("lower")
 }
@@ -1631,8 +1641,10 @@ fn ds_bpermute_wave64_preserves_32_lane_half() {
         atomic_umax: false,
             bias_as_gradients: false,
             narrow_waves: false,
+            rt_miss: false,
             host_wave32: false,
             view_marks: false,
+            mac: Default::default(),
         })
         .unwrap();
         assert!(lowered.wave_ops);
@@ -1729,8 +1741,10 @@ fn lower_ps_for_early_z(
         atomic_umax: false,
         bias_as_gradients: false,
         narrow_waves: false,
+        rt_miss: false,
         host_wave32: false,
         view_marks,
+        mac: Default::default(),
     })
     .expect("lower")
 }
@@ -1808,6 +1822,45 @@ fn pixel_shader_skips_early_depth_stencil_with_discard_depth_or_uav() {
         true,
     );
     assert!(!uav.early_depth_stencil);
+}
+
+/// `VICTORY_EARLY_DEPTH`: a pixel program whose console code tests depth
+/// before it (`DB_SHADER_CONTROL` bit 12) declares D3D12's early test with
+/// the switch on, also where it stores to a title view (which keeps the
+/// read-mark rule off); not with the switch off, not where it exports depth,
+/// and not where the console tests after it.
+#[test]
+fn the_consoles_early_depth_test_is_declared_with_the_switch() {
+    let set = |on| crate::emit::EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(on)));
+    let store = [
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 64
+        0xFA00_0040,
+        0xBF8C_0000, // s_waitcnt lgkmcnt(0)
+        0xE070_0000, // buffer_store_dword v2, off, s[8:11], 0
+        0x8002_0000,
+    ];
+    let colour = [0xF800_180F, 0x0504_0302];
+    let before = crate::emit::DEPTH_BEFORE_SHADER;
+    set(true);
+    let given = lower_ps_for_early_z(&store, colour, Vec::new(), before, true);
+    assert!(given.early_depth_stencil, "the console's early test, with a view store");
+    let plain = lower_ps_for_early_z(&[], colour, Vec::new(), before, false);
+    assert!(plain.early_depth_stencil, "no read marks: the switch alone");
+    assert!(!lower_ps_for_early_z(&store, colour, Vec::new(), 0, true).early_depth_stencil, "console tests after");
+    assert!(
+        !lower_ps_for_early_z(&store, colour, Vec::new(), before | 1, true).early_depth_stencil,
+        "depth export"
+    );
+    set(false);
+    assert!(!lower_ps_for_early_z(&store, colour, Vec::new(), before, true).early_depth_stencil, "switch off");
+    crate::emit::EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+    #[cfg(windows)]
+    if let Ok(mut v) = crate::emit::validator::Validator::load(
+        crate::emit::validator::Validator::default_path().as_deref(),
+    ) {
+        v.validate(&mut given.dxil.clone()).unwrap();
+        v.validate(&mut plain.dxil.clone()).unwrap();
+    }
 }
 
 /// GLOBAL `op` with address `s[saddr:saddr+1] + vaddr + offset`.

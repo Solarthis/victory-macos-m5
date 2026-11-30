@@ -83,8 +83,10 @@ fn lower(
         atomic_umax: false,
         bias_as_gradients: false,
         narrow_waves: false,
+        rt_miss: false,
         host_wave32: false,
         view_marks,
+        mac: Default::default(),
     })
     .expect("lower")
 }

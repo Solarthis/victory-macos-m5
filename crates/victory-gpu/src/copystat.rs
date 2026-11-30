@@ -140,12 +140,95 @@ pub(crate) enum C {
     TwinToDepthBytes,
     TwinToTwin,
     TwinToTwinBytes,
+    /// Host copies' takes (`crate::watch`): bytes copied of changed pages a
+    /// take's range holds only in part; with `VICTORY_MEM_SUBPAGE`, bytes
+    /// found held already (not copied) and copied as what a part lacked,
+    /// pages guarded and held in part, parts dropped because the page was
+    /// written, and parts dropped at copy-back.
+    PartBytes,
+    SubpageHeldBytes,
+    SubpageGapBytes,
+    SubpageTaken,
+    SubpageStale,
+    SubpageReleased,
+    /// Pages a take left open because they rest after writes
+    /// (`crate::watch`), and dispatches left out because only rays would
+    /// read what they write (`crate::pipeline`): of the skinning passes,
+    /// and of the structure builder.
+    GuardRested,
+    RaySkinningSkipped,
+    RayBuilderSkipped,
+    /// Guarding (`crate::watch`, `VICTORY_PROTECT_*`): system calls asking
+    /// a page's region (`GetWriteWatch`, `VirtualQuery`), and pages whose
+    /// region was known already; calls giving write access back; pages
+    /// marked written without opening them; runs written through the
+    /// runtime's own views, and their bytes.
+    ProtectQueries,
+    ProtectKnown,
+    OpenCalls,
+    MarkOnly,
+    OwnWrites,
+    OwnBytes,
 }
-const COUNTERS: usize = C::TwinToTwinBytes as usize + 1;
+const COUNTERS: usize = C::OwnBytes as usize + 1;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+/// The same counts since the process started, kept only while the draw
+/// cost profile is on (`crate::drawcost`), which logs its own periods.
+static TOTAL: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
-    COUNT[c as usize].fetch_add(n, Relaxed);
+    let i = c as usize;
+    COUNT[i].fetch_add(n, Relaxed);
+    if crate::drawcost::on() {
+        TOTAL[i].fetch_add(n, Relaxed);
+    }
+}
+
+/// A counter's count since the process started (0 unless the draw cost
+/// profile is on).
+pub(crate) fn total(c: C) -> u64 {
+    TOTAL[c as usize].load(Relaxed)
+}
+
+/// Bytes presented to host copy paths. The separate unmapped counter records
+/// zero-filled holes, and refresh requests are reported before deduplication.
+#[derive(Clone, Copy)]
+pub(crate) enum Path {
+    Refresh,
+    Title,
+    Fill,
+    TextureRead,
+    DescriptorRead,
+    CopyBack,
+}
+
+const PATHS: [(Path, &str); 6] = [
+    (Path::Refresh, "refresh"),
+    (Path::Title, "title"),
+    (Path::Fill, "fill"),
+    (Path::TextureRead, "texture read"),
+    (Path::DescriptorRead, "descriptor read"),
+    (Path::CopyBack, "copy-back"),
+];
+static PATH_COUNT: [[AtomicU64; 2]; PATHS.len()] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0)] }; PATHS.len()];
+
+pub(crate) fn transfer(path: Path, bytes: usize) {
+    let [count, total] = &PATH_COUNT[path as usize];
+    count.fetch_add(1, Relaxed);
+    total.fetch_add(bytes as u64, Relaxed);
+}
+
+fn log_paths(frames: f64) {
+    for (path, label) in PATHS {
+        let [count, total] = &PATH_COUNT[path as usize];
+        tracing::info!(
+            path = label,
+            calls_per_frame = count.swap(0, Relaxed) as f64 / frames,
+            bytes_per_frame = total.swap(0, Relaxed) as f64 / frames,
+            "host copy path"
+        );
+    }
 }
 
 /// A counter's count so far, for the tests.
@@ -312,6 +395,7 @@ pub(crate) fn page_faults() -> u64 {
 /// Logs the counters per frame over `frames` frames, and the ranges that
 /// took most bytes.
 pub(crate) fn log(frames: f64) {
+    log_paths(frames);
     static FAULTS: AtomicU64 = AtomicU64::new(0);
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
@@ -410,6 +494,34 @@ pub(crate) fn log(frames: f64) {
         .map(|(line, total, longest)| format!("watch.rs:{line} {:.1} ms (longest {longest:.1})", total / frames))
         .collect();
     tracing::info!("  guard lock held per frame: {}", held.join(", "));
+    tracing::info!(
+        "  per frame: {:.1} pages left open to rest after writes; ray-only dispatches left out: {:.1} skinning, \
+         {:.1} structure builder",
+        c[C::GuardRested as usize],
+        c[C::RaySkinningSkipped as usize],
+        c[C::RayBuilderSkipped as usize],
+    );
+    tracing::info!(
+        "  pages held in part per frame: {:.2} MB copied of changed pages a range holds in part; \
+         VICTORY_MEM_SUBPAGE: {:.2} MB found held, {:.2} MB copied as what parts lacked, {:.1} pages taken in part, \
+         {:.1} parts dropped by writes, {:.1} at copy-back",
+        mb(c[C::PartBytes as usize]),
+        mb(c[C::SubpageHeldBytes as usize]),
+        mb(c[C::SubpageGapBytes as usize]),
+        c[C::SubpageTaken as usize],
+        c[C::SubpageStale as usize],
+        c[C::SubpageReleased as usize],
+    );
+    tracing::info!(
+        "  protection per frame: {:.0} region queries, {:.0} regions known; {:.0} open calls; {:.0} pages marked \
+         without opening; {:.0} runs written through own views ({:.2} MB)",
+        c[C::ProtectQueries as usize],
+        c[C::ProtectKnown as usize],
+        c[C::OpenCalls as usize],
+        c[C::MarkOnly as usize],
+        c[C::OwnWrites as usize],
+        mb(c[C::OwnBytes as usize]),
+    );
     tracing::info!(
         "  heap blocks of {} KiB or more per frame: {:.0} made ({:.1} MB) in {:.2} ms, {:.0} freed ({:.1} MB) \
          in {:.2} ms, {:.0} resized ({:.1} MB) in {:.2} ms",

@@ -115,8 +115,10 @@ fn lowered() -> lower::Lowered {
         atomic_umax: false,
         bias_as_gradients: false,
         narrow_waves: false,
+        rt_miss: false,
         host_wave32: false,
         view_marks: false,
+        mac: Default::default(),
     })
     .expect("lower")
 }

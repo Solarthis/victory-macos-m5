@@ -946,7 +946,9 @@ fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })?;
     Ok(HostShader {
         stage: HwStage::Cs,
@@ -1463,12 +1465,36 @@ pub enum View<'a> {
     Levels(u32, u32),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// A texture of the GFX10 image dimension `dim` (0 1D, 1 2D, 2 3D, 3
+    /// cube, 5 2D array) holding `data`, RGBA32F texels or with `uint`
+    /// R32_UINT ones, as an SRV or with `uav` a UAV read back like the
+    /// others.
+    Image {
+        dim: u8,
+        uav: bool,
+        uint: bool,
+        size: [u32; 3],
+        data: &'a [u32],
+    },
+    /// A buffer UAV holding these dwords, viewed as [`View::Buffer`] views
+    /// them, read back like the other UAVs.
+    Uav { data: &'a [u32], stride: Stride },
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
     UintTextureUav(u32, u32),
     /// An R32G32_UINT texture UAV (width, height), zeroed (64-bit atomics).
     Uint2TextureUav(u32, u32),
+    /// A 2D texture in this format (width, height, levels), not filled and
+    /// not read back: an unordered view of level `uav` whose description
+    /// names the format and the level, or without one a shader view of
+    /// every level (size queries, `uav_size_tests`).
+    Sized {
+        format: DXGI_FORMAT,
+        size: (u32, u32),
+        levels: u32,
+        uav: Option<u32>,
+    },
     /// An RGBA32_UINT texture UAV (width, height), zeroed.
     Uint4TextureUav(u32, u32),
     /// A typed RGBA16F buffer UAV of this many elements, zeroed.
@@ -1519,6 +1545,12 @@ pub fn view_strides(views: &[View]) -> Vec<u32> {
             View::Buffer { stride: Stride::Structured(n), .. } => n,
             View::Buffer { stride: Stride::Format(f, n), .. } | View::TypedUav(f, _, n) => n | kind(f),
             View::HalfUav(_) => 8,
+            View::Uav { stride, .. } => match stride {
+                Stride::Raw => 4,
+                Stride::Typed => 16,
+                Stride::Structured(n) => n,
+                Stride::Format(f, n) => n | kind(f),
+            },
             _ => 0,
         })
         .collect()
@@ -1878,7 +1910,39 @@ impl Host {
                             &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        uavs.push((b, None, n, rb));
+                        uavs.push((b, None, n, rb, 1));
+                    }
+                    View::Sized { format, size: (w, h), levels, uav } => {
+                        let (flags, state) = match uav {
+                            Some(_) => (
+                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            ),
+                            None => (
+                                D3D12_RESOURCE_FLAG_NONE,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            ),
+                        };
+                        let mut desc = texture_as(w, h, flags, format);
+                        desc.MipLevels = levels as u16;
+                        let t = make(D3D12_HEAP_TYPE_DEFAULT, &desc, state)?;
+                        match uav {
+                            Some(level) => {
+                                let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                                    Format: format,
+                                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                        Texture2D: D3D12_TEX2D_UAV {
+                                            MipSlice: level,
+                                            PlaneSlice: 0,
+                                        },
+                                    },
+                                };
+                                dev.CreateUnorderedAccessView(&t, None, Some(&view), at);
+                            }
+                            None => dev.CreateShaderResourceView(&t, None, at),
+                        }
+                        keep.push(t);
                     }
                     View::TextureUav(w, h)
                     | View::UintTextureUav(w, h)
@@ -1903,7 +1967,167 @@ impl Host {
                             &buffer(u64::from(pitch * h), D3D12_RESOURCE_FLAG_NONE),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        uavs.push((t, Some((w, h, format)), words, rb));
+                        uavs.push((t, Some((w, h, format)), words, rb, 1));
+                    }
+                    View::Image {
+                        dim,
+                        uav,
+                        uint,
+                        size: [w, h, d],
+                        data,
+                    } => {
+                        let (format, words) = if uint {
+                            (DXGI_FORMAT_R32_UINT, 1)
+                        } else {
+                            (DXGI_FORMAT_R32G32B32A32_FLOAT, 4)
+                        };
+                        let flags = if uav {
+                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                        } else {
+                            D3D12_RESOURCE_FLAG_NONE
+                        };
+                        let mut desc = texture_as(w, h, flags, format);
+                        desc.DepthOrArraySize = d as u16;
+                        if dim == 0 {
+                            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+                        } else if dim == 2 {
+                            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+                        }
+                        let t = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        // A 3D texture is one subresource of `d` slices.
+                        let (parts, depth) = if dim == 2 { (1, d) } else { (d, 1) };
+                        let pitch = (w * 4 * words).next_multiple_of(256);
+                        let row = (w * words) as usize;
+                        for part in 0..parts {
+                            let rows = h * depth;
+                            let mut staged = vec![0u32; (pitch / 4 * rows) as usize];
+                            let first = (part * rows) as usize * row;
+                            for y in 0..rows as usize {
+                                let to = y * (pitch / 4) as usize;
+                                staged[to..to + row]
+                                    .copy_from_slice(&data[first + y * row..first + (y + 1) * row]);
+                            }
+                            let up = upload(&staged)?;
+                            let mut from = footprint_as(&up, w, h, format, words);
+                            from.Anonymous.PlacedFootprint.Footprint.Depth = depth;
+                            let mut to = subresource(&t);
+                            to.Anonymous.SubresourceIndex = part;
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            keep.push(up);
+                        }
+                        if uav {
+                            list.ResourceBarrier(&[transition(
+                                &t,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            )]);
+                            dev.CreateUnorderedAccessView(&t, None, None, at);
+                            let rb = make(
+                                D3D12_HEAP_TYPE_READBACK,
+                                &buffer(u64::from(pitch * h * d), D3D12_RESOURCE_FLAG_NONE),
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            )?;
+                            if parts != 1 {
+                                return Err("an array UAV".into());
+                            }
+                            uavs.push((t, Some((w, h * depth, format)), words, rb, depth));
+                        } else {
+                            list.ResourceBarrier(&[transition(
+                                &t,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                            let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: format,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                ..Default::default()
+                            };
+                            match dim {
+                                0 => {
+                                    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+                                    view.Anonymous.Texture1D.MipLevels = 1;
+                                }
+                                1 => {
+                                    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                                    view.Anonymous.Texture2D.MipLevels = 1;
+                                }
+                                2 => {
+                                    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                                    view.Anonymous.Texture3D.MipLevels = 1;
+                                }
+                                3 => {
+                                    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                                    view.Anonymous.TextureCube.MipLevels = 1;
+                                }
+                                _ => {
+                                    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                                    view.Anonymous.Texture2DArray.MipLevels = 1;
+                                    view.Anonymous.Texture2DArray.ArraySize = d;
+                                }
+                            }
+                            dev.CreateShaderResourceView(&t, Some(&view), at);
+                            keep.push(t);
+                        }
+                    }
+                    View::Uav { data, stride } => {
+                        let n = data.len() as u32;
+                        let bytes = u64::from(n) * 4;
+                        let (format, elements, stride, flags) = match stride {
+                            Stride::Raw => {
+                                (DXGI_FORMAT_R32_TYPELESS, n, 0, D3D12_BUFFER_UAV_FLAG_RAW)
+                            }
+                            Stride::Typed => (
+                                DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                n / 4,
+                                0,
+                                D3D12_BUFFER_UAV_FLAG_NONE,
+                            ),
+                            Stride::Structured(s) => (
+                                DXGI_FORMAT_UNKNOWN,
+                                n * 4 / s,
+                                s,
+                                D3D12_BUFFER_UAV_FLAG_NONE,
+                            ),
+                            Stride::Format(f, e) => {
+                                (f, n * 4 / e, 0, D3D12_BUFFER_UAV_FLAG_NONE)
+                            }
+                        };
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: elements,
+                                    StructureByteStride: stride,
+                                    Flags: flags,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                        let up = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &up, 0, bytes);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        keep.push(up);
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, n, rb, 1));
                     }
                     View::Cbv(data) => {
                         let b = upload(data)?;
@@ -2017,7 +2241,7 @@ impl Host {
                                 &buffer(u64::from(n) * 4, D3D12_RESOURCE_FLAG_NONE),
                                 D3D12_RESOURCE_STATE_COPY_DEST,
                             )?;
-                            uavs.push((b, None, n, rb));
+                            uavs.push((b, None, n, rb, 1));
                         }
                     }
                     View::Pair => {}
@@ -2103,27 +2327,24 @@ impl Host {
                             &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        uavs.push((b, None, n, rb));
+                        uavs.push((b, None, n, rb, 1));
                     }
                 }
             }
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
-            for (r, size, n, rb) in &uavs {
+            for (r, size, n, rb, depth) in &uavs {
                 list.ResourceBarrier(&[transition(
                     r,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
                 match size {
-                    Some((w, h, format)) => list.CopyTextureRegion(
-                        &footprint_as(rb, *w, *h, *format, *n),
-                        0,
-                        0,
-                        0,
-                        &subresource(r),
-                        None,
-                    ),
+                    Some((w, h, format)) => {
+                        let mut to = footprint_as(rb, *w, *h / *depth, *format, *n);
+                        to.Anonymous.PlacedFootprint.Footprint.Depth = *depth;
+                        list.CopyTextureRegion(&to, 0, 0, 0, &subresource(r), None);
+                    }
                     None => list.CopyBufferRegion(rb, 0, r, 0, u64::from(*n) * 4),
                 }
             }
@@ -2138,7 +2359,7 @@ impl Host {
                 std::thread::yield_now();
             }
             let mut out = Vec::new();
-            for (_, size, n, rb) in &uavs {
+            for (_, size, n, rb, _) in &uavs {
                 let mut p = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut p)).map_err(err)?;
                 let words = match size {

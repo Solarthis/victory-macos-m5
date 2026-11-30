@@ -19,6 +19,9 @@
 
 use std::collections::HashMap;
 
+pub(crate) mod forms;
+pub(crate) mod walk;
+
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
@@ -225,7 +228,13 @@ pub fn build_bounded(
         });
     }
     split_irreducible(&mut blocks)?;
+    Ok(rename(blocks, wave64))
+}
 
+/// SSA values for linked blocks of a reducible graph whose every block is
+/// reachable: each register read names the value it sees, each write a new
+/// one, and phis join them.
+fn rename(mut blocks: Vec<Block>, wave64: bool) -> Program {
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -284,11 +293,11 @@ pub fn build_bounded(
         }
     }
     remove_trivial_phis_steps(&mut blocks, values);
-    Ok(Program {
+    Program {
         wave64,
         blocks,
         inputs,
-    })
+    }
 }
 
 /// Placeholder before renaming.

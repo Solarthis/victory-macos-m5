@@ -298,7 +298,9 @@ fn lower_program(words: &[u32]) -> Result<HostShader, String> {
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })
     .map_err(e)?;
     Ok(HostShader {

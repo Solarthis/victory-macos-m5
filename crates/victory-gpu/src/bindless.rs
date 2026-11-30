@@ -9,7 +9,7 @@
 //! such shaders first brings all of them up to date (what changed since,
 //! `crate::watch`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -37,9 +37,134 @@ const KINDS: [&str; 4] = ["buffer", "unordered buffer", "placed texture", "other
 
 /// A heap's slots that view title memory, and the distinct buffer ranges
 /// and textures among them (with how many slots view each).
-#[derive(Default)]
+///
+/// In stripes: runs of [`VIEWED_RUN`] title slots go to the stripes in turn,
+/// each stripe with the slots, ranges and hulls of its own slots behind a
+/// lock of its own (a copy's hull is the union of its stripes' hulls). One
+/// lock held all of them before, and every view a title thread or a heap
+/// sync made took it while holding the slot's own lock (binds split, boot
+/// sp-1: 35 of a dispatch bind's 83 us went in that bookkeeping). With
+/// `VICTORY_VIEWED_STRIPES` (`1`, or `abK` with the draw cost profile's A/B
+/// schedule; off by default) a slot's update takes its stripe's lock alone;
+/// off, [`Viewed::whole`] is taken first, as the one lock was, and readers
+/// of every stripe hold it throughout.
 pub(crate) struct Viewed {
-    inner: Mutex<Inner>,
+    whole: Mutex<()>,
+    stripes: Box<[Mutex<Inner>]>,
+    /// Bit `s` is set while stripe `s` has `!inner.textures.is_empty()`.
+    texture_stripes: AtomicU64,
+    /// Bit `s` is set while stripe `s` has `inner.uav_hulls > 0`.
+    uav_stripes: AtomicU64,
+    /// With [`spans_quick`], a bit per title slot that may be in
+    /// its stripe's `slots`: set under its lock as the slot goes in, cleared
+    /// as [`Viewed::set`] takes it out (a slot [`Inner::forget`] drops stays
+    /// set, which says only "may"). Past its end every slot may be.
+    may_hold: Box<[AtomicU64]>,
+}
+
+impl Default for Viewed {
+    fn default() -> Self {
+        Self::with_slots(0)
+    }
+}
+
+/// Title slots in a run of one stripe of [`Viewed`].
+const VIEWED_RUN: usize = 1024;
+
+/// Stripes of a [`Viewed`] (fewer for a heap with fewer runs).
+const VIEWED_STRIPES: usize = 64;
+
+const _: () = assert!(VIEWED_STRIPES <= 64);
+
+/// `VICTORY_VIEWED_STRIPES`, parsed once from the environment.
+fn viewed_stripes_experiment() -> crate::drawcost::Experiment {
+    static ON: std::sync::OnceLock<crate::drawcost::Experiment> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::drawcost::Experiment::parse(std::env::var("VICTORY_VIEWED_STRIPES").ok().as_deref(), false))
+}
+
+/// Whether [`Viewed`]'s stripes are locked on their own
+/// (`VICTORY_VIEWED_STRIPES`).
+fn viewed_stripes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = STRIPES_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    viewed_stripes_experiment().on()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`viewed_stripes`] for the tests of one thread.
+    static STRIPES_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A stripe of [`Viewed`], locked (with the whole lock while stripes are
+/// off).
+struct ViewedGuard<'a> {
+    viewed: &'a Viewed,
+    stripe: usize,
+    // Dropped in this order: the stripe's lock before `whole`.
+    inner: std::sync::MutexGuard<'a, Inner>,
+    _whole: Option<std::sync::MutexGuard<'a, ()>>,
+}
+
+impl Drop for ViewedGuard<'_> {
+    fn drop(&mut self) {
+        self.viewed.update_stripe_bits(self.stripe, &self.inner);
+    }
+}
+
+impl std::ops::Deref for ViewedGuard<'_> {
+    type Target = Inner;
+
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for ViewedGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.inner
+    }
+}
+
+/// Since the last [`quick_counts`]: slots written with nothing title memory
+/// feeds that left the lock of [`Viewed`] alone ([`spans_quick`]), and
+/// writes that took it.
+static SPANS_QUICK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+thread_local! {
+    /// [`spans_quick`] for the tests of one thread.
+    static QUICK_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`SPANS_QUICK`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn quick_counts() -> [u64; 2] {
+    [0, 1].map(|i| SPANS_QUICK[i].swap(0, Relaxed))
+}
+
+/// Whether a slot written with nothing title memory feeds (no view, or one
+/// of memory the title does not write) leaves the heap's [`Viewed`] and its
+/// lock alone when the slot is not in it (`VICTORY_SPANS_QUICK=1`; off by
+/// default: the lock is taken for every write, as before).
+///
+/// Ported from readmet3xt-lab/foxhound 96dfd9b (from
+/// Belobug/VIctory-Belobug-AMD a284ca7: there every record the round of the
+/// heaps' records mirrored went by one lock of the heap's spans of placed
+/// views, and 4 of the 16 ms a frame the submitting thread waited for the
+/// round were its threads waiting on it). Here that lock is the one of the
+/// heap's slots viewing title memory, which every view the title writes or
+/// copies goes by. What is done is the same: taking out a slot that is not
+/// there does nothing.
+pub(crate) fn spans_quick() -> bool {
+    #[cfg(test)]
+    if let Some(on) = QUICK_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
 }
 
 type Range = (usize, u64, u64, bool);
@@ -52,12 +177,16 @@ type Hull = (Arc<Shadow>, u64, u64, bool, Option<u32>);
 struct Inner {
     slots: HashMap<u32, Seen>,
     ranges: BTreeMap<Range, (u32, Arc<Shadow>)>,
-    textures: BTreeMap<usize, u32>,
+    /// Per title texture, the slots viewing it: an entry names its slots, so
+    /// releasing the texture ([`Inner::forget`]) does not search the heap.
+    textures: BTreeMap<usize, BTreeSet<u32>>,
     /// `ranges` merged per copy and kind ([`Viewed::ranges`]), kept current
     /// as ranges come and go (each list running heap shaders asks for all
     /// of them; rebuilt whole after every change, they cost 13-27 ms a frame,
     /// run perf4).
     hulls: HashMap<(usize, bool), Hull>,
+    /// Count of unordered-access (`uav == true`) entries currently in `hulls`.
+    uav_hulls: usize,
     /// Per copy and kind (unordered access): the copy, and how many ranges
     /// start and end at each offset, so that the hulls are made from the
     /// copies, not from every range (the title rewrites slots between most
@@ -79,7 +208,7 @@ fn tally(counts: &mut BTreeMap<u64, u32>, at: u64, add: bool) {
 }
 
 impl Inner {
-    fn count(&mut self, seen: &Seen, add: bool) {
+    fn count(&mut self, index: u32, seen: &Seen, add: bool) {
         let step = |n: &mut u32| if add { *n += 1 } else { *n = n.saturating_sub(1) };
         match seen {
             Seen::Buffer(shadow, address, len, uav) => {
@@ -105,39 +234,201 @@ impl Inner {
                     };
                     match hull {
                         Some(hull) => {
-                            self.hulls.insert((key.0, key.3), hull);
+                            let prev = self.hulls.insert((key.0, key.3), hull);
+                            if key.3 && prev.is_none() {
+                                self.uav_hulls += 1;
+                            }
                         }
                         None => {
                             self.ends.remove(&(key.0, key.3));
-                            self.hulls.remove(&(key.0, key.3));
+                            let prev = self.hulls.remove(&(key.0, key.3));
+                            if key.3 && prev.is_some() {
+                                self.uav_hulls -= 1;
+                            }
                         }
                     }
                 }
             }
             Seen::Texture(r) => {
-                let n = self.textures.entry(*r).or_insert(0);
-                step(n);
-                if *n == 0 {
+                let slots = self.textures.entry(*r).or_default();
+                if add {
+                    slots.insert(index);
+                } else {
+                    slots.remove(&index);
+                }
+                if slots.is_empty() {
                     self.textures.remove(r);
                 }
             }
             Seen::Left(_) => {}
         }
     }
+
+    /// The title released the texture `resource`: the slots viewing it go.
+    fn forget(&mut self, resource: usize) {
+        if let Some(slots) = self.textures.remove(&resource) {
+            #[cfg(feature = "diagnostics")]
+            {
+                FORGOTTEN[0].fetch_add(1, Relaxed);
+                FORGOTTEN[1].fetch_add(slots.len() as u64, Relaxed);
+            }
+            for index in slots {
+                self.slots.remove(&index);
+            }
+        }
+    }
 }
 
 impl Viewed {
+    /// For a heap of `slots` title slots (with [`spans_quick`], a bit for each).
+    pub(crate) fn with_slots(slots: u32) -> Self {
+        let words = if spans_quick() { (slots as usize).div_ceil(64) } else { 0 };
+        let stripes = if cfg!(not(test)) && matches!(viewed_stripes_experiment(), crate::drawcost::Experiment::Off) {
+            1
+        } else {
+            (slots as usize).div_ceil(VIEWED_RUN).clamp(1, VIEWED_STRIPES)
+        };
+        Viewed {
+            whole: Mutex::new(()),
+            stripes: (0..stripes).map(|_| Mutex::default()).collect(),
+            texture_stripes: AtomicU64::new(0),
+            uav_stripes: AtomicU64::new(0),
+            may_hold: (0..words).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Updates this stripe's bit in `texture_stripes` and `uav_stripes` while
+    /// `self.stripes[stripe]` is locked.
+    fn update_stripe_bits(&self, stripe: usize, inner: &Inner) {
+        let bit = 1u64 << stripe;
+        if inner.textures.is_empty() {
+            if self.texture_stripes.load(Relaxed) & bit != 0 {
+                self.texture_stripes.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+            }
+        } else if self.texture_stripes.load(Relaxed) & bit == 0 {
+            self.texture_stripes.fetch_or(bit, std::sync::atomic::Ordering::Release);
+        }
+        if inner.uav_hulls == 0 {
+            if self.uav_stripes.load(Relaxed) & bit != 0 {
+                self.uav_stripes.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+            }
+        } else if self.uav_stripes.load(Relaxed) & bit == 0 {
+            self.uav_stripes.fetch_or(bit, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The stripe holding title slot `index`, locked.
+    fn lock_slot(&self, index: u32) -> ViewedGuard<'_> {
+        let whole = (!viewed_stripes()).then(|| self.whole.lock().unwrap_or_else(|e| e.into_inner()));
+        let stripe = (index as usize / VIEWED_RUN) % self.stripes.len();
+        ViewedGuard {
+            viewed: self,
+            stripe,
+            inner: self.stripes[stripe].lock().unwrap_or_else(|e| e.into_inner()),
+            _whole: whole,
+        }
+    }
+
+    /// `f` on each stripe in turn, one locked at a time (all of them under
+    /// the whole lock while stripes are off).
+    fn each(&self, mut f: impl FnMut(&mut Inner)) {
+        let whole = (!viewed_stripes()).then(|| self.whole.lock().unwrap_or_else(|e| e.into_inner()));
+        for stripe in &self.stripes {
+            f(&mut stripe.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        drop(whole);
+    }
+
+    /// `f` on each stripe in `mask`, one locked at a time (under the whole
+    /// lock while stripes are off).
+    fn each_masked(&self, mut mask: u64, mut f: impl FnMut(usize, &mut Inner)) {
+        if mask == 0 {
+            return;
+        }
+        let whole = (!viewed_stripes()).then(|| self.whole.lock().unwrap_or_else(|e| e.into_inner()));
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(stripe) = self.stripes.get(s) {
+                f(s, &mut stripe.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+        drop(whole);
+    }
+
+    /// The hulls of every stripe, merged per copy and kind: a copy's hull is
+    /// from its stripes' first start to their last end.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn hulls(&self) -> Vec<Hull> {
+        let mut merged: HashMap<(usize, bool), Hull> = HashMap::new();
+        self.each(|inner| {
+            for (key, hull) in &inner.hulls {
+                match merged.get_mut(key) {
+                    Some(m) => {
+                        let end = (m.1 + m.2).max(hull.1 + hull.2);
+                        m.1 = m.1.min(hull.1);
+                        m.2 = end - m.1;
+                    }
+                    None => {
+                        merged.insert(*key, hull.clone());
+                    }
+                }
+            }
+        });
+        merged.into_values().collect()
+    }
+
+    /// A slot whose unordered view reaches `len` bytes of `shadow` at
+    /// `address` (tests: no view or resource needed; VIctory-macOS #520).
+    #[cfg(test)]
+    pub(crate) fn add_unordered(&self, shadow: &Arc<Shadow>, address: u64, len: u64) {
+        let seen = Seen::Buffer(shadow.clone(), address, len, true);
+        self.lock_slot(u32::MAX).count(u32::MAX, &seen, true); // no slot: only textures name theirs
+    }
+
+    /// Whether title slot `index` may be in `inner.slots` ([`Viewed::may_hold`]).
+    fn may_hold(&self, index: u32) -> bool {
+        self.may_hold
+            .get(index as usize / 64)
+            .is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) >> (index % 64) & 1 != 0)
+    }
+
     /// Title slot `index` now holds `view` (none: no view), made on the
     /// host (`made`) or left without a host view.
+    ///
+    /// (Every write of a title slot is under its heap's lock of the slots,
+    /// `HostHeap::mirror` and `HostHeap::evict`, so whether a slot is in
+    /// `may_hold` changes for one writer at a time.)
     pub(crate) fn set(&self, index: u32, view: Option<&View>, made: bool) {
         let seen = view.and_then(|v| if made { seen(v) } else { Some(Seen::Left(left_kind(v))) });
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = inner.slots.remove(&index) {
-            inner.count(&old, false);
+        let quick = spans_quick();
+        if quick && seen.is_none() && !self.may_hold(index) {
+            SPANS_QUICK[0].fetch_add(1, Relaxed);
+            return;
         }
-        if let Some(seen) = seen {
-            inner.count(&seen, true);
-            inner.slots.insert(index, seen);
+        if quick {
+            SPANS_QUICK[1].fetch_add(1, Relaxed);
+        }
+        let bit = self.may_hold.get(index as usize / 64).map(|w| (w, 1u64 << (index % 64)));
+        let locking = crate::drawcost::bind::span(crate::drawcost::bind::P::ViewedLock);
+        let mut inner = self.lock_slot(index);
+        drop(locking);
+        if let Some(old) = inner.slots.remove(&index) {
+            inner.count(index, &old, false);
+        }
+        match seen {
+            Some(seen) => {
+                inner.count(index, &seen, true);
+                inner.slots.insert(index, seen);
+                if let Some((word, bit)) = bit {
+                    word.fetch_or(bit, std::sync::atomic::Ordering::Release);
+                }
+            }
+            None => {
+                if let Some((word, bit)) = bit {
+                    word.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+                }
+            }
         }
     }
 
@@ -145,12 +436,27 @@ impl Viewed {
     /// (shader resource, unordered access): copy, start, bytes.
     #[cfg(any(test, feature = "diagnostics"))]
     fn ranges(&self) -> Vec<Hull> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).hulls.values().cloned().collect()
+        self.hulls()
+    }
+
+    /// Snapshot of distinct title texture resources currently viewed by this
+    /// heap, for the background heap worker.
+    pub(crate) fn texture_resources(&self) -> Vec<usize> {
+        let mut all = BTreeSet::new();
+        let mask = self.texture_stripes.load(std::sync::atomic::Ordering::Acquire);
+        self.each_masked(mask, |_, inner| all.extend(inner.textures.keys().copied()));
+        all.into_iter().collect()
+    }
+
+    /// Whether any title-written texture is currently viewed by this heap.
+    pub(crate) fn has_textures(&self) -> bool {
+        self.texture_stripes.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 }
 
 /// What a made view reads that title memory feeds.
 fn seen(view: &View) -> Option<Seen> {
+    let _caller = crate::drawcost::exact::caller(crate::drawcost::exact::Caller::Bindless);
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     if let View::Shader(resource, _) = view
@@ -231,37 +537,42 @@ pub(crate) fn uploads(
             work.push((staging.clone(), copy.clone()));
         }
     }
+    let worker_on = crate::heap_worker::on();
     let mut done = std::collections::HashSet::new();
-    for viewed in heaps {
-        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for &r in inner.textures.keys() {
-            if !done.insert(r) {
-                continue;
-            }
-            // Not made (given up, or never read): nothing to bring up.
-            let Some(texture) = crate::resource::made_copy(r as This) else {
-                continue;
-            };
-            // Only what shaders read lately (the eviction pass's stamps):
-            // the heaps view thousands of textures a frame never reads, and
-            // bringing each up whenever its pages change re-uploaded about
-            // 4 GB in 30-46 world frames (runs evict2, noevict1).
-            // shortcut: a texture read again after a gap is brought up after
-            // the submission that read it, which can see bytes one refresh
-            // old (a slot the title rewrites is made fresh anyway); upload on
-            // the mark itself if that shows.
-            if !texture.used_recently() {
-                continue;
-            }
-            // Its contents are the host's since a host copy wrote it.
-            if texture.host_written.load(Relaxed) {
-                continue;
-            }
-            if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
-                && staged.insert(Arc::as_ptr(&staging))
-            {
-                work.push((staging, texture));
-            }
+    if !worker_on {
+        for viewed in heaps {
+            let mask = viewed.texture_stripes.load(std::sync::atomic::Ordering::Acquire);
+            viewed.each_masked(mask, |_, inner| {
+                for &r in inner.textures.keys() {
+                    if !done.insert(r) {
+                        continue;
+                    }
+                    // Not made (given up, or never read): nothing to bring up.
+                    let Some(texture) = crate::resource::made_copy(r as This) else {
+                        continue;
+                    };
+                    // Only what shaders read lately (the eviction pass's stamps):
+                    // the heaps view thousands of textures a frame never reads, and
+                    // bringing each up whenever its pages change re-uploaded about
+                    // 4 GB in 30-46 world frames (runs evict2, noevict1).
+                    // shortcut: a texture read again after a gap is brought up after
+                    // the submission that read it, which can see bytes one refresh
+                    // old (a slot the title rewrites is made fresh anyway); upload on
+                    // the mark itself if that shows.
+                    if !texture.used_recently() {
+                        continue;
+                    }
+                    // Its contents are the host's since a host copy wrote it.
+                    if texture.host_written.load(Relaxed) {
+                        continue;
+                    }
+                    if let Some(staging) = crate::texture::staging(r as This, &texture.texture)
+                        && staged.insert(Arc::as_ptr(&staging))
+                    {
+                        work.push((staging, texture));
+                    }
+                }
+            });
         }
     }
     let mut recorded = false;
@@ -275,13 +586,69 @@ pub(crate) fn uploads(
             UPLOADED.fetch_add(1, Relaxed);
         }
     }
+    let ready = if worker_on {
+        let ready = crate::heap_worker::take_ready();
+        for item in ready.iter_uploads() {
+            let still_made = crate::resource::made_copy(item.resource as This)
+                .is_some_and(|c| Arc::ptr_eq(&c, &item.copy));
+            if !still_made {
+                crate::heap_worker::STATS[5].fetch_add(1, Relaxed);
+                continue;
+            }
+            if let Some(p) = &item.publish {
+                let key_matches =
+                    crate::descriptor::view_and_key(p.handle).is_some_and(|(_, k)| k == p.key);
+                if !key_matches {
+                    crate::heap_worker::STATS[4].fetch_add(1, Relaxed);
+                    if item.upload.is_some()
+                        && !item.copy.host_written.load(Relaxed)
+                        && !item.copy.is_gpu_written()
+                    {
+                        item.staging.invalidate();
+                    }
+                    continue;
+                }
+            }
+            if let Some(upload) = &item.upload {
+                if item.copy.host_written.load(Relaxed) || item.copy.is_gpu_written() {
+                    crate::heap_worker::STATS[5].fetch_add(1, Relaxed);
+                } else if staged.insert(Arc::as_ptr(&item.staging)) {
+                    readable.extend(crate::texture::record_upload(
+                        list,
+                        &item.copy,
+                        &item.staging,
+                        upload,
+                    ));
+                    item.staging.mark_uploaded_once();
+                    recorded = true;
+                    #[cfg(feature = "diagnostics")]
+                    UPLOADED.fetch_add(1, Relaxed);
+                }
+            }
+            if let Some(p) = &item.publish
+                && let Some(host) = crate::descriptor::heap(p.heap as This).made_host()
+            {
+                let shown = host.publish(p.index, p.handle, p.key);
+                crate::heap_worker::STATS[if shown { 3 } else { 4 }].fetch_add(1, Relaxed);
+            }
+        }
+        if !heaps.is_empty() {
+            crate::descriptor::kick_worker_heaps();
+        }
+        (!ready.is_empty() && recorded).then_some(ready)
+    } else {
+        None
+    };
     if !readable.is_empty() {
         // SAFETY: an open list; the barriers name live textures.
         unsafe { list.list.ResourceBarrier(&readable) };
     }
     list.close();
     // A list recording nothing is not run (its reset next time is fine).
-    recorded.then_some(Uploads(guard))
+    recorded.then_some(Uploads {
+        list: guard,
+        worker: Mutex::new(ready),
+    })
 }
 
 /// The upload list, used under its lock only.
@@ -291,11 +658,32 @@ pub(crate) struct Holder(Option<HostList>);
 unsafe impl Send for Holder {}
 
 /// The upload list of a submission, ours until it has run.
-pub(crate) struct Uploads(std::sync::MutexGuard<'static, Holder>);
+pub(crate) struct Uploads {
+    list: std::sync::MutexGuard<'static, Holder>,
+    worker: Mutex<Option<crate::heap_worker::ReadyDrain>>,
+}
 
 impl Uploads {
     pub(crate) fn list(&self) -> &HostList {
-        self.0.0.as_ref().expect("made before it is handed out")
+        self.list.0.as_ref().expect("made before it is handed out")
+    }
+
+    /// Whether it holds uploads the background heap worker staged.
+    pub(crate) fn has_worker(&self) -> bool {
+        self.worker.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Returns worker-owned staging chunks immediately once the submission's
+    /// GPU fence has completed.
+    pub(crate) fn release_worker(&self) {
+        drop(self.worker.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+
+    /// Takes the drain instead, for a submission whose wait happens on the
+    /// retire thread (`VICTORY_RETIRE_LATE`); dropping it there returns the
+    /// staging once the fence has completed.
+    pub(crate) fn take_worker(&self) -> Option<crate::heap_worker::ReadyDrain> {
+        self.worker.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
@@ -314,16 +702,46 @@ impl Uploads {
 /// Copies the title has not written since they took it are passed by: a
 /// world submission's heaps reach ~9,000 copies, a few of them written.
 pub(crate) fn refresh(viewed: &Viewed, mut add: impl FnMut(&Arc<Shadow>, usize, usize)) {
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-    for (shadow, address, len, uav, bit) in inner.hulls.values() {
-        if !shadow.clean() && !crate::watch::clean_bit(*bit) {
-            let (address, len) = if *uav && shadow.marked() {
-                shadow.page_range(*address, *len)
-            } else {
-                (*address, *len)
-            };
+    let hull = |shadow: &Arc<Shadow>, address: u64, len: u64, uav: bool, bit: Option<u32>, add: &mut dyn FnMut(&Arc<Shadow>, usize, usize)| {
+        if !shadow.clean() && !crate::watch::clean_bit(bit) {
+            let (address, len) = if uav && shadow.marked() { shadow.page_range(address, len) } else { (address, len) };
             add(shadow, address as usize, len as usize);
         }
+    };
+    if viewed.stripes.len() == 1 {
+        let inner = viewed.lock_slot(0);
+        for (shadow, address, len, uav, bit) in inner.hulls.values() {
+            hull(shadow, *address, *len, *uav, *bit, &mut add);
+        }
+        return;
+    }
+    // Stripes: a copy's hull is the union of its stripes' dirty hulls
+    // (first start to last end), merged in a single pass, then added
+    // outside the stripes' locks.
+    let mut merged: HashMap<(usize, bool), (Arc<Shadow>, u64, u64, bool)> = HashMap::new();
+    viewed.each(|inner| {
+        for (&key, (shadow, address, len, uav, bit)) in &inner.hulls {
+            if shadow.clean() || crate::watch::clean_bit(*bit) {
+                continue;
+            }
+            match merged.get_mut(&key) {
+                Some(m) => {
+                    m.1 = m.1.min(*address);
+                    m.2 = m.2.max(address + len);
+                }
+                None => {
+                    merged.insert(key, (shadow.clone(), *address, address + len, *uav));
+                }
+            }
+        }
+    });
+    for (shadow, from, to, uav) in merged.into_values() {
+        let (address, len) = if uav && shadow.marked() {
+            shadow.page_range(from, to - from)
+        } else {
+            (from, to - from)
+        };
+        add(&shadow, address as usize, len as usize);
     }
 }
 
@@ -334,7 +752,7 @@ pub(crate) fn refresh_slot(
     index: u32,
     mut add: impl FnMut(&Arc<Shadow>, usize, usize),
 ) {
-    let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let inner = viewed.lock_slot(index);
     let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(&index) else {
         return;
     };
@@ -343,30 +761,69 @@ pub(crate) fn refresh_slot(
     }
 }
 
+/// [`refresh_slot`] for several slots of one heap under one lock of its
+/// slots: the buffer ranges of the views in `indices` whose copies the title
+/// changed, put in `out` (added to the batch after, without the lock, which
+/// title threads writing views wait on).
+pub(crate) fn slot_ranges(viewed: &Viewed, indices: impl Iterator<Item = u32>, out: &mut Vec<(Arc<Shadow>, usize, usize)>) {
+    // By stripe, locking only stripes named by `indices`.
+    let n = viewed.stripes.len();
+    let mut by_stripe: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut mask = 0u64;
+    for index in indices {
+        let s = (index as usize / VIEWED_RUN) % n;
+        mask |= 1u64 << s;
+        by_stripe[s].push(index);
+    }
+    viewed.each_masked(mask, |stripe, inner| {
+        for index in &by_stripe[stripe] {
+            if let Some(Seen::Buffer(shadow, address, len, _)) = inner.slots.get(index)
+                && !shadow.clean()
+                && !crate::watch::clean_bit(shadow.dirty_bit())
+            {
+                out.push((shadow.clone(), *address as usize, *len as usize));
+            }
+        }
+    });
+}
+
 /// Heap UAV ranges that may need to refresh a widened SRV after a later
 /// buffer barrier. Computed heap indices do not name ordinary write steps.
 pub(crate) fn widened_writes(viewed: &Viewed) -> Vec<(Arc<Shadow>, usize, usize)> {
+    let mut out = Vec::new();
+    widened_writes_into(viewed, &mut out);
+    out
+}
+
+/// [`widened_writes`] added to `out` (with `VICTORY_WIDENED_IN_PLACE=1` the
+/// list's buffer, kept from barrier to barrier: the world's heaps have tens
+/// of thousands). From VIctory-macOS #520.
+pub(crate) fn widened_writes_into(viewed: &Viewed, out: &mut Vec<(Arc<Shadow>, usize, usize)>) {
     if !crate::under_wine() {
-        return Vec::new();
+        return;
     }
-    viewed
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .ranges
-        .iter()
-        .filter(|((_, address, end, uav), _)| *uav && address < end)
-        .map(|((_, address, end, _), (_, shadow))| {
-            (shadow.clone(), *address as usize, (end - address) as usize)
-        })
-        .collect()
+    let mask = viewed.uav_stripes.load(std::sync::atomic::Ordering::Acquire);
+    viewed.each_masked(mask, |_, inner| {
+        out.extend(
+            inner
+                .ranges
+                .iter()
+                .filter(|((_, address, end, uav), _)| *uav && address < end)
+                .map(|((_, address, end, _), (_, shadow))| {
+                    (shadow.clone(), *address as usize, (end - address) as usize)
+                }),
+        );
+    });
 }
 
 /// Draws and dispatches run with heap-indexing shaders, those of them
-/// writing through the heap, textures uploaded for heaps (diagnostics).
+/// writing through the heap, textures uploaded for heaps, released textures
+/// a heap viewed and the slots taken with them (diagnostics).
 static HEAP_DRAWS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 #[cfg(feature = "diagnostics")]
 static UPLOADED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static FORGOTTEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// A draw or dispatch runs a shader that indexes the heap (and writes
 /// through it).
@@ -412,10 +869,11 @@ pub(crate) fn register(viewed: &Arc<Viewed>) {
 pub(crate) fn forget(resource: usize) {
     let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for viewed in heaps.iter().filter_map(std::sync::Weak::upgrade) {
-        let mut inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.textures.remove(&resource).is_some() {
-            inner.slots.retain(|_, seen| !matches!(seen, Seen::Texture(r) if *r == resource));
-        }
+        let mask = viewed.texture_stripes.load(std::sync::atomic::Ordering::Acquire);
+        viewed.each_masked(mask, |s, inner| {
+            inner.forget(resource);
+            viewed.update_stripe_bits(s, inner);
+        });
     }
 }
 
@@ -425,50 +883,53 @@ pub(crate) fn forget(resource: usize) {
 pub(crate) fn log(frames: f64) {
     let [draws, writes] = [0, 1].map(|i| HEAP_DRAWS[i].swap(0, Relaxed) as f64 / frames);
     let uploaded = UPLOADED.swap(0, Relaxed) as f64 / frames;
+    let [forgotten, taken] = [0, 1].map(|i| FORGOTTEN[i].swap(0, Relaxed) as f64 / frames);
     let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for viewed in heaps.iter().filter_map(std::sync::Weak::upgrade) {
-        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut left = [0u32; KINDS.len()];
         let (mut buffers, mut textures) = (0u32, 0u32);
         // Placed textures left null: the largest at each address.
         let mut placed = HashMap::new();
-        for seen in inner.slots.values() {
-            match seen {
-                Seen::Buffer(..) => buffers += 1,
-                Seen::Texture(_) => textures += 1,
-                Seen::Left((k, address, bytes)) => {
-                    left[*k] += 1;
-                    if *k == 2 {
-                        let b = placed.entry(*address).or_insert(0u64);
-                        *b = (*b).max(*bytes);
+        let (mut ranges, mut bytes) = (0usize, 0u64);
+        let mut copies = std::collections::HashSet::new();
+        let mut distinct = BTreeSet::new();
+        viewed.each(|inner| {
+            for seen in inner.slots.values() {
+                match seen {
+                    Seen::Buffer(..) => buffers += 1,
+                    Seen::Texture(_) => textures += 1,
+                    Seen::Left((k, address, size)) => {
+                        left[*k] += 1;
+                        if *k == 2 {
+                            let b = placed.entry(*address).or_insert(0u64);
+                            *b = (*b).max(*size);
+                        }
                     }
                 }
             }
-        }
+            ranges += inner.ranges.len();
+            bytes += inner.ranges.keys().map(|&(_, a, b, _)| b - a).sum::<u64>();
+            copies.extend(inner.ranges.keys().map(|k| k.0));
+            distinct.extend(inner.textures.keys().copied());
+        });
         let placed_mb = placed.values().sum::<u64>() as f64 / 1e6;
-        let bytes: u64 = inner.ranges.keys().map(|&(_, a, b, _)| b - a).sum();
-        drop(inner);
         let hulls = viewed.ranges();
         let uav_hulls: u64 = hulls.iter().filter(|r| r.3).map(|r| r.2).sum();
         let all_hulls: u64 = hulls.iter().map(|r| r.2).sum();
-        let inner = viewed.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let copies = {
-            let mut c: Vec<usize> = inner.ranges.keys().map(|k| k.0).collect();
-            c.dedup();
-            c.len()
-        };
+        let copies = copies.len();
         let left: Vec<String> = KINDS.iter().zip(left).map(|(k, n)| format!("{k} {n}")).collect();
         let all = crate::shadow::all();
         let all_bytes: u64 = all.iter().map(|s| s.range().1).sum();
         tracing::info!(
             "heap views: {draws:.0} draws/frame index the heap ({writes:.0} writing through it), \
-             {uploaded:.0} textures uploaded/frame; slots: {buffers} buffer views ({} ranges, \
+             {uploaded:.0} textures uploaded/frame, {forgotten:.1} released textures/frame viewed in a heap \
+             ({taken:.1} slots); slots: {buffers} buffer views ({} ranges, \
              {:.1} MB, {copies} copies), {textures} title-written textures ({} distinct); \
              left null: {} (placed textures at {} addresses, {placed_mb:.0} MB); \
              host copies of title memory: {} ({:.1} MB); hulls {:.1} MB, unordered {:.1} MB",
-            inner.ranges.len(),
+            ranges,
             bytes as f64 / 1e6,
-            inner.textures.len(),
+            distinct.len(),
             left.join(", "),
             placed.len(),
             all.len(),
@@ -578,13 +1039,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
         let viewed = Viewed::default();
         let set = |slot: u32, range: Option<(u64, u64)>| {
-            let mut inner = viewed.inner.lock().unwrap();
+            let mut inner = viewed.lock_slot(slot);
             if let Some(old) = inner.slots.remove(&slot) {
-                inner.count(&old, false);
+                inner.count(slot, &old, false);
             }
             if let Some((from, len)) = range {
                 let seen = Seen::Buffer(copy.clone(), at + from, len, false);
-                inner.count(&seen, true);
+                inner.count(slot, &seen, true);
                 inner.slots.insert(slot, seen);
             }
         };
@@ -600,6 +1061,156 @@ void main(uint3 id : SV_DispatchThreadID) {
         set(2, None);
         assert!(hull().is_empty());
         crate::shadow::unregister(at as usize, at);
+    }
+
+    /// In stripes (`VICTORY_VIEWED_STRIPES`, on and off): a copy's hull is
+    /// the union of what slots in every stripe view of it, and a texture
+    /// viewed in several stripes is one texture, released from all of them.
+    #[test]
+    fn hulls_and_textures_reach_over_stripes() {
+        for on in [true, false] {
+            STRIPES_FOR_TESTS.with(|s| s.set(Some(on)));
+            let viewed = Viewed::with_slots(64 * VIEWED_RUN as u32);
+            assert_eq!(viewed.stripes.len(), VIEWED_STRIPES);
+            let put = |slot: u32, seen: Seen| {
+                let mut inner = viewed.lock_slot(slot);
+                if let Some(old) = inner.slots.remove(&slot) {
+                    inner.count(slot, &old, false);
+                }
+                inner.count(slot, &seen, true);
+                inner.slots.insert(slot, seen);
+            };
+            let take = |slot: u32| {
+                let mut inner = viewed.lock_slot(slot);
+                if let Some(old) = inner.slots.remove(&slot) {
+                    inner.count(slot, &old, false);
+                }
+            };
+            // Slots 3 and 3 + a run lie in other stripes.
+            assert_eq!(viewed.texture_stripes.load(std::sync::atomic::Ordering::Acquire), 0);
+            put(3, Seen::Texture(0x40));
+            put(3 + VIEWED_RUN as u32, Seen::Texture(0x40));
+            put(5 + 2 * VIEWED_RUN as u32, Seen::Texture(0x50));
+            assert_eq!(viewed.texture_stripes.load(std::sync::atomic::Ordering::Acquire), 0b111);
+            assert_eq!(viewed.texture_resources(), [0x40, 0x50]);
+            assert!(viewed.has_textures());
+            forget_in(&viewed, 0x40);
+            assert_eq!(viewed.texture_stripes.load(std::sync::atomic::Ordering::Acquire), 0b100);
+            assert_eq!(viewed.texture_resources(), [0x50]);
+            take(5 + 2 * VIEWED_RUN as u32);
+            assert_eq!(viewed.texture_stripes.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert!(!viewed.has_textures());
+            let memory = vec![0u8; 0x1000];
+            let at = memory.as_ptr() as u64;
+            crate::shadow::register(at as usize, at, 0x1000);
+            let Some(copy) = crate::shadow::find(at, 0x1000) else {
+                crate::shadow::unregister(at as usize, at);
+                STRIPES_FOR_TESTS.with(|s| s.set(None));
+                return; // no host GPU here
+            };
+            let hull = || viewed.ranges().iter().map(|h| (h.1 - at, h.2)).collect::<Vec<_>>();
+            put(0, Seen::Buffer(copy.clone(), at + 0x100, 0x100, false));
+            put(VIEWED_RUN as u32, Seen::Buffer(copy.clone(), at + 0x800, 0x200, false));
+            put(7 * VIEWED_RUN as u32 + 9, Seen::Buffer(copy.clone(), at + 0x400, 0x10, false));
+            assert_eq!(viewed.uav_stripes.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert_eq!(hull(), [(0x100, 0x900)], "one hull over three stripes");
+            // slot_ranges across specific stripes returns dirty buffer ranges accurately.
+            let mut ranged = Vec::new();
+            slot_ranges(&viewed, [0, 7 * VIEWED_RUN as u32 + 9].into_iter(), &mut ranged);
+            assert!(
+                ranged
+                    .iter()
+                    .all(|&(ref s, from, len)| Arc::ptr_eq(s, &copy) && from as u64 >= at + 0x100 && from as u64 + len as u64 <= at + 0x410),
+                "{:?}",
+                ranged.iter().map(|(_, from, len)| (*from as u64 - at, *len)).collect::<Vec<_>>()
+            );
+            let mut refreshed = Vec::new();
+            refresh(&viewed, |_, address, len| refreshed.push((address as u64 - at, len as u64)));
+            assert!(refreshed.len() <= 1 && refreshed.iter().all(|&(from, len)| from >= 0x100 && from + len <= 0xa00), "{refreshed:?}");
+            // UAV ranges track uav_stripes bitmask and widened_writes_into.
+            put(3 * VIEWED_RUN as u32, Seen::Buffer(copy.clone(), at + 0x200, 0x80, true));
+            assert_eq!(viewed.uav_stripes.load(std::sync::atomic::Ordering::Acquire), 1 << 3);
+            let mut uavs = Vec::new();
+            widened_writes_into(&viewed, &mut uavs);
+            if crate::under_wine() {
+                assert_eq!(uavs.len(), 1);
+                assert_eq!((uavs[0].1 as u64 - at, uavs[0].2 as u64), (0x200, 0x80));
+            }
+            take(3 * VIEWED_RUN as u32);
+            assert_eq!(viewed.uav_stripes.load(std::sync::atomic::Ordering::Acquire), 0);
+            take(VIEWED_RUN as u32);
+            assert_eq!(hull(), [(0x100, 0x310)], "the far range gone");
+            take(0);
+            take(7 * VIEWED_RUN as u32 + 9);
+            assert!(hull().is_empty());
+            crate::shadow::unregister(at as usize, at);
+        }
+        STRIPES_FOR_TESTS.with(|s| s.set(None));
+    }
+
+    /// [`forget`] of one heap (the registry holds every heap).
+    fn forget_in(viewed: &Viewed, resource: usize) {
+        let mask = viewed.texture_stripes.load(std::sync::atomic::Ordering::Acquire);
+        viewed.each_masked(mask, |s, inner| {
+            inner.forget(resource);
+            viewed.update_stripe_bits(s, inner);
+        });
+    }
+
+    /// `VICTORY_SPANS_QUICK`: a slot written with nothing title memory feeds
+    /// leaves the lock alone while it is not held, and is taken out while it
+    /// is; slots past the heap's bits always go by the lock.
+    #[test]
+    fn quick_spans_keep_the_slots_in_step() {
+        QUICK_FOR_TESTS.with(|q| q.set(Some(true)));
+        let viewed = Viewed::with_slots(200);
+        let held = |i: u32| viewed.lock_slot(i).slots.contains_key(&i);
+        let left = View::Unordered(0, 0, None);
+        viewed.set(5, None, false);
+        assert!(!held(5) && !viewed.may_hold(5), "nothing to take out");
+        viewed.set(5, Some(&left), false);
+        assert!(held(5) && viewed.may_hold(5));
+        viewed.set(199, Some(&left), false);
+        assert!(viewed.may_hold(199) && !viewed.may_hold(198) && !viewed.may_hold(6));
+        viewed.set(5, None, false);
+        assert!(!held(5) && !viewed.may_hold(5), "taken out by a write of no view");
+        assert!(held(199));
+        assert!(viewed.may_hold(1000), "past the bits every slot may be held");
+        viewed.set(1000, Some(&left), false);
+        assert!(held(1000));
+        viewed.set(1000, None, false);
+        assert!(!held(1000));
+        // Off, no bits: every write takes the lock, as before.
+        QUICK_FOR_TESTS.with(|q| q.set(Some(false)));
+        let plain = Viewed::with_slots(200);
+        assert!(plain.may_hold.is_empty() && plain.may_hold(5));
+        plain.set(5, Some(&left), false);
+        plain.set(5, None, false);
+        assert!(plain.lock_slot(5).slots.is_empty());
+        QUICK_FOR_TESTS.with(|q| q.set(None));
+    }
+
+    /// A released texture takes the slots viewing it, and only those; a
+    /// texture no slot views has nothing to take.
+    #[test]
+    fn forget_takes_the_texture_slots_only() {
+        let mut inner = Inner::default();
+        for (slot, seen) in [
+            (0, Seen::Texture(0x10)),
+            (1, Seen::Texture(0x20)),
+            (2, Seen::Texture(0x10)),
+            (3, Seen::Left((0, 0, 0))),
+        ] {
+            inner.count(slot, &seen, true);
+            inner.slots.insert(slot, seen);
+        }
+        inner.forget(0x10);
+        assert_eq!(inner.slots.len(), 2);
+        assert!(matches!(inner.slots.get(&1), Some(Seen::Texture(0x20))));
+        assert!(matches!(inner.slots.get(&3), Some(Seen::Left(_))));
+        assert_eq!(inner.textures.keys().copied().collect::<Vec<_>>(), [0x20]);
+        inner.forget(0x30);
+        assert_eq!(inner.slots.len(), 2);
     }
 
     /// The title writes a buffer and a texture, and views of them and of an
@@ -659,6 +1270,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     /// slot 1, let the title `write` (after recording, before submitting),
     /// submit, check the output's host copy.
     fn rounds(src: This, dst: This, tex: This, write: impl Fn(u32, u8)) {
+        let _serial = crate::heap_worker::serial();
         let Some(host) = crate::host::host() else {
             return; // no host GPU here
         };
@@ -709,5 +1321,122 @@ void main(uint3 id : SV_DispatchThreadID) {
                 assert_eq!(v, base + i as u32 + u32::from(texel), "round {round}, dword {i}");
             }
         }
+    }
+
+    /// With `VICTORY_HEAP_WORKER=1`:
+    /// - a placed bindless texture `A` stays null until the worker stages it
+    ///   and `Host::execute` publishes it atomically ahead of the dispatch;
+    /// - a bindless texture `B` whose `host_written` flips before submission
+    ///   has its staged CPU upload skipped so host-written contents are kept;
+    /// - a table-bound texture `C` (`Step::Texture`) uploads synchronously in
+    ///   the very first submission without waiting for the worker.
+    #[test]
+    fn worker_upload_publishes_atomically_and_skips_host_written() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _worker = crate::heap_worker::EnableForTest::new();
+        let null = std::ptr::null();
+        let heap_desc: [u32; 8] = [0, 16, 1, 0, 0, 0, 0, 0];
+        let mut heap = null;
+        let heap_iid = crate::object::guid(
+            0x8efb471d,
+            0x616c,
+            0x4f49,
+            [0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51],
+        );
+        assert_eq!(
+            crate::descriptor::create_heap(null, heap_desc.as_ptr().cast(), &heap_iid, &mut heap),
+            S_OK
+        );
+        let title_heap = crate::descriptor::heap(heap);
+        let slot = |i: u64| title_heap.start + 32 * i;
+        let heap_host = title_heap.host().expect("host view heap");
+
+        let pool = crate::watch::tests::pool(2);
+        let addr_a = pool as u64;
+        let addr_b = (pool + PAGE_BYTES) as u64;
+        // SAFETY: two dedicated pool pages.
+        unsafe {
+            std::ptr::write_bytes(addr_a as *mut u8, 0x33, PAGE_BYTES);
+            std::ptr::write_bytes(addr_b as *mut u8, 0x77, PAGE_BYTES);
+        }
+        let placed_res = [3u32, 0, 0, 0, 4, 0, 1, 1 | 1 << 16, 28, 1, 0, LINEAR, 0, 0];
+        let mut desc_a = [0u32; 16];
+        (desc_a[0], desc_a[1], desc_a[2], desc_a[5]) = (28, 4, 0x1688, 1);
+        (desc_a[10], desc_a[11]) = (addr_a as u32, (addr_a >> 32) as u32);
+        let mut desc_b = desc_a;
+        (desc_b[10], desc_b[11]) = (addr_b as u32, (addr_b >> 32) as u32);
+
+        let src = resource(1, 256, 1, 0, 1);
+        let dst = resource(1, 256, 1, 0, 1);
+        let tex_c = resource(3, 4, 1, 28, LINEAR);
+        let (src_bytes, _) = crate::resource::buffer_bytes(src).unwrap();
+        let (dst_bytes, _) = crate::resource::buffer_bytes(dst).unwrap();
+        let (c_bytes, c_desc) = crate::resource::texture_memory(tex_c).unwrap();
+        let c_size = crate::resource::texture_layout(&c_desc).unwrap().planes[0].layout.size as usize;
+        // SAFETY: owned buffers/texture memory.
+        unsafe {
+            std::ptr::write_bytes(src_bytes, 0, 256);
+            std::ptr::write_bytes(c_bytes.cast_mut(), 0x55, c_size);
+        }
+
+        let srv: [u32; 10] = [39, 1, 0x1688, 0, 0, 0, 64, 0, 1, 0];
+        let uav: [u32; 10] = [39, 1, 0, 0, 64, 0, 0, 0, 1, 0];
+        crate::descriptor::create_srv(null, src, &srv, slot(0));
+        crate::descriptor::create_uav(null, dst, null, &uav, slot(1));
+        crate::descriptor::create_placed_srv(null, &placed_res, &desc_a, slot(2));
+        crate::descriptor::create_placed_srv(null, &placed_res, &desc_b, slot(3));
+        assert!(!heap_host.kept(2) && !heap_host.kept(3), "placed views stay null before worker");
+
+        // Stage A and B on the worker pass, then flip B to `host_written` before submission.
+        _worker.step_heap(title_heap);
+        assert!(crate::heap_worker::has_ready());
+        assert!(!heap_host.kept(2), "not published until Host::execute");
+        let res_b = crate::resource::texture_at(addr_b, &placed_res).unwrap();
+        let copy_b = crate::resource::made_copy(res_b).unwrap();
+        let uploads_b_before = crate::texture::uploads(res_b);
+        copy_b.host_written.store(true, Relaxed);
+
+        // Also attach table-bound texture C synchronously on this list.
+        let copy_c = crate::resource::host_copy(tex_c).unwrap();
+        let (root, pso) = compile();
+        let list = host.new_list().unwrap();
+        crate::texture::upload(&list, tex_c, &copy_c.texture);
+        // SAFETY: open list, live objects.
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap_host.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetComputeRootDescriptorTable(0, heap_host.gpu(0));
+            list.list.SetPipelineState(&pso);
+            list.list.Dispatch(4, 1, 1);
+        }
+        list.defer_heap(&heap_host.viewed);
+        list.close();
+        host.execute(&[&list]);
+
+        // A was published and read 0x33 in that exact submission.
+        assert!(heap_host.kept(2), "slot 2 published at submission");
+        let out = crate::shadow::find(dst_bytes as u64, 256).unwrap();
+        let words = out.read_host(dst_bytes as u64, 4);
+        assert_eq!(words, [0x33, 0x33, 0x33, 0x33], "shader saw A's uploaded texels");
+        // B's CPU upload was skipped because `host_written` flipped before submission.
+        assert_eq!(
+            crate::texture::uploads(res_b),
+            uploads_b_before,
+            "host_written texture upload was skipped"
+        );
+        // Table-bound texture C uploaded synchronously in the first submission.
+        assert_eq!(
+            crate::texture::uploads(tex_c),
+            1,
+            "table-bound texture uploaded synchronously"
+        );
+
+        crate::object::release_ref(heap);
+        crate::object::release_ref(src);
+        crate::object::release_ref(dst);
+        crate::object::release_ref(tex_c);
+        crate::watch::tests::free(pool);
     }
 }

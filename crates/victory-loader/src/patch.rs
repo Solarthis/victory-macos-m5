@@ -1,5 +1,30 @@
 //! Small fixed patches to a title's code at known RVAs.
 
+/// A fresh read-write block of `size` bytes near the image mapped at `base`,
+/// within reach of 32-bit displacements from its code: below it if there is
+/// room, else above.
+pub(crate) fn page_near(base: u64, size: usize) -> Option<*mut core::ffi::c_void> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
+    // Retail images are under 200 MB: 1800 MiB either way still reaches all
+    // of their code.
+    let below = (1..1800u64).filter_map(|step| base.checked_sub(step << 20));
+    let above = (1..1800u64).filter_map(|step| base.checked_add(step << 20));
+    below.chain(above).find_map(|want| {
+        // SAFETY: a plain reservation at a hint; failure returns null.
+        let page = unsafe {
+            VirtualAlloc(
+                want as *const _,
+                size,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        (!page.is_null()).then_some(page)
+    })
+}
+
 /// Replaces the bytes at `rva` of the image mapped at `base` with
 /// `replacement` if `original` is there, before any title thread runs.
 /// False if the bytes differ (another build) or the page could not be made

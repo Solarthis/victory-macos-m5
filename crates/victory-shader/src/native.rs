@@ -177,6 +177,20 @@ pub struct NativeProgram {
 }
 
 impl NativeProgram {
+    /// Whether this is a compute program with root parameters past its user
+    /// SGPRs, which it reads from a table in memory: the first at user-data
+    /// index 16, the table's address in `s0` and `s1`. In Grand Theft Auto
+    /// VI the programs of the console's ray-tracing structure builder
+    /// (`XboxBvhBuilder.dll`) are all of this kind, and no other.
+    pub fn spills_user_data(&self) -> bool {
+        let StageIo::Cs(cs) = &self.io else {
+            return false;
+        };
+        let registers = cs.user_sgprs();
+        let first = self.layout.iter().filter(|p| p.sgprs > 0 && p.user_data >= registers).map(|p| p.user_data).min();
+        self.stage == HwStage::Cs && registers >= 2 && first == Some(16)
+    }
+
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
@@ -1317,5 +1331,37 @@ pub(crate) mod tests {
         );
         root_constants.truncate(40);
         assert!(native_programs(&root_constants).is_err(), "truncated");
+    }
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_compute_program_with_parameters_from_index_16_spills() {
+        let program = |user_sgprs: u32, user_data: &[u8]| NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: user_data
+                .iter()
+                .map(|&user_data| RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 2,
+                    base_register: 0,
+                    user_data,
+                    slot: 0,
+                })
+                .collect(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: user_sgprs << 1, threads: [1, 1, 1] }),
+            code: Vec::new(),
+        };
+        assert!(program(2, &[16, 18]).spills_user_data());
+        assert!(!program(4, &[0, 2]).spills_user_data(), "all in registers");
+        assert!(!program(2, &[4, 16]).spills_user_data(), "not from 16");
+        assert!(!program(0, &[16]).spills_user_data(), "no address of a table");
     }
 }

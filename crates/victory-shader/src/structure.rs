@@ -32,6 +32,9 @@ use crate::gfx10::{Fields, NULL, Operand};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, VCC, Value};
 use crate::resource::lane_of;
 
+mod scc;
+pub use scc::SccData;
+
 /// A per-lane boolean: a node of [`Bools`]. Equal functions are equal nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Bool(u32);
@@ -59,6 +62,18 @@ pub enum Atom {
     Opaque(Value),
     /// A constant mask other than all lanes or none.
     Constant(u64),
+    /// In lockstep ([`lockstep`]): the decision the console wave takes at
+    /// the branch ending this block ([`Structured::waves`]), the same in
+    /// every lane of the wave.
+    Wave(u32),
+}
+
+/// What a console wave tests at a branch: whether any lane of it (or, for
+/// `all`, every lane) is in `lanes`, the lane's own bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaveTest {
+    pub lanes: Bool,
+    pub all: bool,
 }
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
@@ -463,6 +478,10 @@ pub struct Structured {
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: Map<Value, Value>,
+    /// Wave64 masks of [`Structured::other`]: high dword's value by low
+    /// dword's, as uses read the pair (for masks written one dword at a time
+    /// by two `s_mov_b32`).
+    pub other_highs: Map<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
     /// they are written: every such lane reaches the writing block, so a
     /// ballot there gives the mask as data.
@@ -470,9 +489,29 @@ pub struct Structured {
     /// `v_readlane_b32` results of a constant lane: the SGPR value that
     /// `v_writelane_b32` spilled to that lane, the same along every path.
     pub restored: Map<Value, Value>,
+    /// SCC values of lane-mask operations that something other than their
+    /// own branch reads: where the wave's value comes from.
+    pub scc_masks: Map<Value, SccData>,
     /// A pixel's discards, by block and instruction: the lanes (EXEC there)
     /// the instruction takes out of the live mask, which here stay in it.
     pub discards: Map<(usize, usize), Bool>,
+    /// The lane's bit of what a lane-mask join ([`Atom::Phi`]) takes in on
+    /// an edge, by its low dword's value, where nothing read that value as
+    /// a mask (spills read back, single-mask joins, copies).
+    pub joined: Map<Value, Bool>,
+    /// In lockstep ([`lockstep`]), the wave's tests by the block their
+    /// branch ends; `None` for the per-lane form.
+    pub waves: Option<Map<usize, WaveTest>>,
+}
+
+/// Whether `VICTORY_MASK_JOIN_FIX` is enabled (default ON — pure exact
+/// correctness fixes for spilled/single-mask lane-mask joins, post-loop
+/// EXEC SCC selects, and single-dword SGPR mask pairs; `0` disables).
+pub(crate) fn mask_join_fix_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_MASK_JOIN_FIX").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
 }
 
 impl Structured {
@@ -487,7 +526,22 @@ impl Structured {
 
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true)
+    structure_as(program, true, false)
+}
+
+/// The program as one console wave runs it, each lane under its own EXEC: a
+/// branch on a wave-wide test of a mask goes the way the whole wave goes
+/// ([`Atom::Wave`]), not by the lane's own bit, so every lane of the wave
+/// runs the same blocks, as the console's one program counter does. A lane
+/// outside EXEC runs the vector instructions' guards false and the scalar
+/// ones with the others.
+///
+/// What [`structure`] gives for a host whose waves cannot be split by
+/// per-lane control flow: a console wave in two host waves, which pass each
+/// other values through group-shared memory, only where all of them are
+/// (`emit::lower::halves`).
+pub fn lockstep(program: &Program) -> Result<Structured, ShaderError> {
+    structure_as(program, true, true)
 }
 
 /// The per-lane form with a pixel's discarded lanes taken out of the live
@@ -495,11 +549,16 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// what a program needs whose discarded lanes would read values no
 /// surviving lane does (see [`Structured::discards`]).
 pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false)
+    structure_as(program, false, false)
 }
 
-fn structure_as(program: &Program, helpers: bool) -> Result<Structured, ShaderError> {
+fn structure_as(
+    program: &Program,
+    helpers: bool,
+    lockstep: bool,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.lockstep = lockstep;
     if !helpers {
         l.kills.clear();
     }
@@ -540,6 +599,14 @@ struct Lanes<'a> {
     /// For branches: SCC of a mask operation ("some lane is set") as the
     /// lane's own bit.
     scc_lane: Map<Value, Bool>,
+    /// Of [`Lanes::scc_lane`], the SCCs set when every lane is in the mask
+    /// (`s_cmp_eq_u64`); the others, when any lane is.
+    scc_all: Set<Value>,
+    /// Branches go the way the console wave goes ([`lockstep`]).
+    lockstep: bool,
+    waves: Map<usize, WaveTest>,
+    /// The result each lane-mask operation's SCC tests, by that SCC.
+    scc_results: Map<Value, Key>,
     /// Joins resolved to a constant, to check once all edges are known.
     joins: Vec<Join>,
     /// Per block: what a lane knows on entry, over forward edges only.
@@ -553,7 +620,22 @@ struct Lanes<'a> {
     /// A pixel's discards (see [`Structured::discards`]) by block and
     /// instruction.
     kills: HashSet<(usize, usize)>,
+    /// The incoming masks of each join made an [`Atom::Phi`] this round.
+    phi_joins: Vec<Vec<Key>>,
+    /// While [`Lanes::join_arguments`] runs: the masks it works out, kept
+    /// apart from `masks` and `other`.
+    late: Option<Late>,
 }
+
+/// What [`Lanes::join_arguments`] works out for one join argument.
+#[derive(Default)]
+struct Late {
+    found: Map<Key, (Bool, bool)>,
+    open: Vec<Key>,
+    failed: bool,
+}
+
+const MAX_LATE: usize = 64;
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
 /// incoming mask held (or failed) on its edge.
@@ -617,12 +699,18 @@ impl<'a> Lanes<'a> {
             masks: Map::default(),
             other: Map::default(),
             scc_lane: Map::default(),
+            scc_all: Set::default(),
+            lockstep: false,
+            waves: Map::default(),
+            scc_results: Map::default(),
             joins: Vec::new(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
             active: Set::default(),
             restored: Map::default(),
             kills: HashSet::new(),
+            phi_joins: Vec::new(),
+            late: None,
         };
         for block in blocks {
             if let Exit::Branch { taken, not_taken } = block.exit
@@ -695,10 +783,14 @@ impl<'a> Lanes<'a> {
         self.masks.clear();
         self.other.clear();
         self.scc_lane.clear();
+        self.scc_all.clear();
+        self.waves.clear();
+        self.scc_results.clear();
         self.joins.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
         self.active.clear();
+        self.phi_joins.clear();
     }
 
     /// Lane masks, branch conditions and forward-edge knowledge, block by
@@ -766,7 +858,10 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { taken, not_taken } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                let mut w = self.branch(last);
+                let mut w = match self.lockstep.then(|| self.wave_branch(b, last)) {
+                    Some(Some(w)) => w,
+                    _ => self.branch(last),
+                };
                 // A discard's "no lane is left" exit: no lane takes it (the
                 // live mask keeps every lane, see `kills`).
                 if let Some(live) = self.discards(last)
@@ -784,7 +879,39 @@ impl<'a> Lanes<'a> {
                 self.when[b] = Some(w);
             }
         }
+        if self.lockstep {
+            self.back_edge_masks();
+        }
         execs
+    }
+
+    /// Resolves what lane-mask joins take over back edges, which nothing may
+    /// read before the join: a join of the wave's masks (EXEC round a loop)
+    /// needs the lane's bit on every edge.
+    fn back_edge_masks(&mut self) {
+        let p = self.p;
+        loop {
+            let before = self.masks.len() + self.other.len();
+            for block in &p.blocks {
+                for lo in &block.phis {
+                    let Reg::S(code) = lo.reg else {
+                        continue;
+                    };
+                    let Some(hi) = block.phis.iter().find(|h| h.reg == Reg::S(code + 1)) else {
+                        continue;
+                    };
+                    if !self.masks.contains_key(&(lo.value, hi.value)) {
+                        continue;
+                    }
+                    for (&a, &b) in lo.args.iter().zip(&hi.args) {
+                        self.mask((a, b));
+                    }
+                }
+            }
+            if self.masks.len() + self.other.len() == before {
+                return;
+            }
+        }
     }
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
@@ -877,7 +1004,27 @@ impl<'a> Lanes<'a> {
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
+        let scc_masks = scc::classify(self.p, &self.scc_results, self.lockstep);
+        let joined = if mask_join_fix_enabled() {
+            self.join_arguments()
+        } else {
+            Map::default()
+        };
+        let mut other_highs: Map<Value, Value> = Map::default();
+        if mask_join_fix_enabled() {
+            let mut twice: Vec<Value> = Vec::new();
+            for &(lo, hi) in self.other.keys().filter(|(lo, hi)| lo != hi) {
+                if other_highs.insert(lo, hi).is_some_and(|old| old != hi) {
+                    twice.push(lo);
+                }
+            }
+            for lo in twice {
+                other_highs.remove(&lo);
+            }
+        }
         Ok(Structured {
+            scc_masks,
+            other_highs,
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             other: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
@@ -898,11 +1045,38 @@ impl<'a> Lanes<'a> {
                 .iter()
                 .filter_map(|&(b, i)| execs[b][i].map(|e| ((b, i), e)))
                 .collect(),
+            joined,
             bools: self.b,
             exits,
             guards,
             reach: cond.to_vec(),
+            waves: self.lockstep.then_some(self.waves),
         })
+    }
+
+    fn join_arguments(&mut self) -> Map<Value, Bool> {
+        let mut joined = Map::default();
+        let joins = std::mem::take(&mut self.phi_joins);
+        let tracked = |l: &Self, a: &Key| l.masks.contains_key(a) || l.other.contains_key(a);
+        if joins.iter().flatten().all(|a| tracked(self, a)) {
+            return joined;
+        }
+        for &a in joins.iter().flatten() {
+            if tracked(self, &a) || joined.contains_key(&a.0) {
+                continue;
+            }
+            self.late = Some(Late::default());
+            let (m, derived) = self.mask(a);
+            let failed = self.late.take().is_none_or(|l| l.failed);
+            if self.b.overflow {
+                self.b.overflow = false;
+                return Map::default();
+            }
+            if derived && !failed {
+                joined.insert(a.0, m);
+            }
+        }
+        joined
     }
 
     fn key(&self, value: impl Fn(Reg) -> Option<Value>, code: u8) -> Option<Key> {
@@ -938,6 +1112,16 @@ impl<'a> Lanes<'a> {
         if let Some(&m) = self.other.get(&k) {
             return (m, false);
         }
+        if let Some(late) = &mut self.late {
+            if let Some(&found) = late.found.get(&k) {
+                return found;
+            }
+            if late.failed || late.open.len() >= MAX_LATE || late.open.contains(&k) {
+                late.failed = true;
+                return (Bool::FALSE, false);
+            }
+            late.open.push(k);
+        }
         let p = self.p;
         let restored = (
             self.restored.get(&k.0).copied(),
@@ -971,6 +1155,11 @@ impl<'a> Lanes<'a> {
                 (m, derived)
             }
         };
+        if let Some(late) = &mut self.late {
+            late.open.pop();
+            late.found.insert(k, (m, derived));
+            return (m, derived);
+        }
         let cache = if derived {
             &mut self.masks
         } else {
@@ -1018,6 +1207,10 @@ impl<'a> Lanes<'a> {
         {
             return Some((m, derived));
         }
+        if let Some(late) = &mut self.late {
+            late.failed = true;
+            return Some((Bool::FALSE, false));
+        }
         if !self.unresolved.contains(&id) {
             for value in [true, false] {
                 let b = &mut self.b;
@@ -1037,6 +1230,7 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
+        self.phi_joins.push(args);
         let born = self.index[block];
         Some((self.b.atom(Atom::Phi(id), born), derived))
     }
@@ -1124,9 +1318,13 @@ impl<'a> Lanes<'a> {
             "cselect" => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
                 let scc = inst.read(Reg::Scc)?;
-                let born = self.born(scc);
-                let u = self.b.atom(Atom::Uniform(scc), born);
-                (self.b.ite(u, a, c), None)
+                if mask_join_fix_enabled() && self.clear_after_loop(scc) {
+                    (c, None)
+                } else {
+                    let born = self.born(scc);
+                    let u = self.b.atom(Atom::Uniform(scc), born);
+                    (self.b.ite(u, a, c), None)
+                }
             }
             _ => {
                 let (a, c) = (arg(0, self)?, arg(1, self)?);
@@ -1140,6 +1338,44 @@ impl<'a> Lanes<'a> {
             derived,
             scc,
         })
+    }
+
+    /// Whether SCC value `scc` is clear wherever it is read: the instruction
+    /// before an `s_cbranch_execnz` closing a loop wrote it as "the EXEC it
+    /// leaves is not empty", and the wave exits `do { .. } while (EXEC)` with
+    /// EXEC empty.
+    fn clear_after_loop(&self, scc: Value) -> bool {
+        let Some(&(b, i)) = self.defs.get(&scc) else {
+            return false;
+        };
+        let block = &self.p.blocks[b];
+        let (Some(writer), Some(last)) = (block.insts.get(i), block.insts.last()) else {
+            return false;
+        };
+        let width = if self.p.wave64 { "_b64" } else { "_b32" };
+        let masks = writer
+            .name()
+            .strip_prefix("s_")
+            .and_then(|n| n.strip_suffix(width))
+            .map(|op| op.trim_end_matches("_saveexec").trim_end_matches("_wrexec"))
+            .is_some_and(|f| {
+                matches!(
+                    f,
+                    "and" | "or" | "xor" | "andn2" | "orn2" | "andn1" | "orn1" | "nand" | "nor" | "xnor"
+                )
+            });
+        let exec = writer.write(Reg::S(EXEC));
+        let back = match block.exit {
+            Exit::Branch { taken, .. } => self.index[taken] <= self.index[b],
+            _ => false,
+        };
+        masks
+            && back
+            && i + 2 == block.insts.len()
+            && exec.is_some()
+            && last.name() == "s_cbranch_execnz"
+            && last.read(Reg::S(EXEC)) == exec
+            && (!self.p.wave64 || last.read(Reg::S(EXEC + 1)) == writer.write(Reg::S(EXEC + 1)))
     }
 
     fn combine(&mut self, f: &str, a: Bool, c: Bool) -> Option<Bool> {
@@ -1212,6 +1448,10 @@ impl<'a> Lanes<'a> {
                     }
                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
                         self.scc_lane.insert(scc, m);
+                        // A mask operation's result is EXEC or its SGPRs.
+                        if let Some((k, _)) = r.exec.or(r.dst) {
+                            self.scc_results.insert(scc, k);
+                        }
                     }
                 }
                 // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
@@ -1233,6 +1473,9 @@ impl<'a> Lanes<'a> {
                         ne
                     };
                     self.scc_lane.insert(scc, m);
+                    if rest.starts_with("eq") {
+                        self.scc_all.insert(scc);
+                    }
                 }
             }
             Fields::Valu(v) => {
@@ -1351,6 +1594,44 @@ impl<'a> Lanes<'a> {
             }
         }
         false
+    }
+
+    /// The condition under which the console wave takes block `b`'s closing
+    /// branch, if it tests a mask; `None` for a branch on a scalar, which
+    /// every lane decides alike as it is.
+    fn wave_branch(&mut self, b: usize, inst: &Inst) -> Option<Bool> {
+        // (the tested lanes, whether all of them must be, branch when not)
+        let (lanes, all, negated) = match inst.name() {
+            "s_cbranch_execz" => (self.exec(inst), false, true),
+            "s_cbranch_execnz" => (self.exec(inst), false, false),
+            n @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                let exec = self.exec(inst);
+                let vcc = match self.key(|r| inst.read(r), VCC) {
+                    Some(k) => self.mask(k).0,
+                    None => Bool::FALSE,
+                };
+                (
+                    self.b.and(vcc, exec),
+                    false,
+                    n.ends_with('z') && !n.ends_with("nz"),
+                )
+            }
+            n => {
+                let scc = inst.read(Reg::Scc)?;
+                let &m = self.scc_lane.get(&scc)?;
+                (m, self.scc_all.contains(&scc), n == "s_cbranch_scc0")
+            }
+        };
+        // A mask every lane agrees on without looking needs no test.
+        let wave = if lanes == Bool::TRUE || lanes == Bool::FALSE {
+            self.waves.remove(&b);
+            lanes
+        } else {
+            self.waves.insert(b, WaveTest { lanes, all });
+            let born = self.index[b];
+            self.b.atom(Atom::Wave(b as u32), born)
+        };
+        Some(if negated { self.b.not(wave) } else { wave })
     }
 
     /// The per-lane condition under which a block's closing branch is taken.

@@ -10,7 +10,11 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+#[cfg(windows)]
+pub mod beside;
 pub mod d3d12x;
+#[cfg(windows)]
+pub mod dbghelp;
 pub mod display;
 pub mod dsp;
 #[cfg(windows)]
@@ -19,6 +23,7 @@ pub mod dstorage;
 pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;
+pub(crate) mod fsr4;
 pub mod gameinput;
 pub mod kernel;
 #[cfg(windows)]
@@ -31,6 +36,8 @@ pub mod read_stats;
 pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
+#[cfg(windows)]
+pub mod streamstat;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -76,9 +83,13 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(lifecycle::module());
     #[cfg(windows)]
     all.push(net::module());
+    #[cfg(windows)]
+    all.push(dbghelp::module());
     all.push(rpcrt4::module());
     #[cfg(windows)]
     all.push(xmem::module());
+    #[cfg(windows)]
+    all.push(xmem::virtual_free_module());
     #[cfg(windows)]
     all.push(xsystem::module());
     #[cfg(windows)]

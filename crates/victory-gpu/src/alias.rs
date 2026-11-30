@@ -13,6 +13,9 @@
 //! keeps the host copies. The probe at start-up ([`supported`]) still falls
 //! back to the copies where the remap does not work.
 
+#[cfg(feature = "diagnostics")]
+pub(crate) mod sparse;
+
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Memory::{
@@ -426,7 +429,8 @@ impl Drop for PhysicalHeap {
 #[cfg(feature = "diagnostics")]
 pub fn physical_heap(len: usize) -> Option<PhysicalHeap> {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_PHYSICAL_TILES") && supported().is_some())
+    if !*ENABLED.get_or_init(|| (crate::switch::on("VICTORY_PHYSICAL_TILES") && supported().is_some())
+            || sparse::physical_buffers_enabled())
         || len == 0
         || !len.is_multiple_of(PAGE)
     {
@@ -494,7 +498,9 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
     // SAFETY: `buffer` is alive.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = crate::shadow::Shadow::new_aliased(buffer, gpu_mem, gpu, base as u64, len as u64);
-    crate::shadow::register_aliased(shadow);
+    if !crate::shadow::try_register_aliased(shadow) {
+        return false;
+    }
     if len >= 16 << 20 {
         tracing::info!(
             base = format_args!("{base:#x}"),
@@ -509,6 +515,147 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
         );
     }
     true
+}
+
+/// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (the title's
+/// 32-bit graphics heap used in place, after avatarmanz/VIctory-7900XTX
+/// `86dc109`); unset or anything else: off.
+pub fn port_constants() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_UNIFIED`: `1` puts every section of XMem physical pages on the
+/// pages of a D3DMetal buffer ([`SharedPages`]) and hands each title view of
+/// them to the GPU side in place (`victory_hle`'s `xmem`), as renderer port
+/// #1 does for the 32-bit heap alone. The console's memory is unified, and
+/// a Mac's is too: the GPU then reads what the title wrote where it wrote
+/// it, with no write tracking, upload, compare or copy-back of that memory
+/// (FQY55kai/ZJOU-VICTORY's switch of the same name, `d9c1752`, which
+/// moves the card copies of title buffers into memory both sides map).
+/// Unset or anything else: off.
+pub fn unified() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_UNIFIED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Pages of a D3DMetal buffer that views of title memory are remapped onto,
+/// for a caller that lays the views out itself (`victory_hle`'s `xmem`,
+/// renderer port #1). Where Windows opens a heap on the title's own pages,
+/// D3DMetal refuses, so the title's pages become the buffer's instead.
+pub struct SharedPages {
+    buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    data: usize,
+    len: usize,
+}
+
+// SAFETY: the resource is free-threaded, and `data` is its persistent
+// mapping, only handed out as an address.
+unsafe impl Send for SharedPages {}
+// SAFETY: as above.
+unsafe impl Sync for SharedPages {}
+
+impl SharedPages {
+    /// `len` zeroed bytes, or `None` where views cannot be remapped.
+    pub fn new(len: usize) -> Option<Self> {
+        let zeroed = supported()?;
+        if len < PAGE || !len.is_multiple_of(PAGE) {
+            return None;
+        }
+        let (buffer, data) = host()?.shared_buffer(len as u64)?;
+        if !zeroed {
+            // SAFETY: our `len`-byte mapping, shown nowhere else yet.
+            unsafe { std::ptr::write_bytes(data, 0, len) };
+        }
+        Some(Self {
+            buffer,
+            data: data as usize,
+            len,
+        })
+    }
+
+    /// The buffer's own CPU view, valid while this lives.
+    pub fn cpu_address(&self) -> usize {
+        self.data
+    }
+
+    /// Replaces the view at `at` with the pages from `offset` on.
+    ///
+    /// # Safety
+    /// The caller owns the `len` bytes mapped at `at`, and keeps this alive
+    /// while they stay mapped.
+    pub unsafe fn alias_view(&self, at: usize, offset: usize, len: usize) -> bool {
+        if at == 0
+            || len == 0
+            || [at, offset, len].iter().any(|n| !n.is_multiple_of(PAGE))
+            || offset.checked_add(len).is_none_or(|end| end > self.len)
+        {
+            return false;
+        }
+        // SAFETY: the caller owns the destination; the source is inside our
+        // buffer's mapping (checked above).
+        let r = unsafe {
+            mach::remap_shared(
+                at as u64,
+                (self.data + offset) as u64,
+                len as u64,
+                mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
+            )
+        };
+        r.msg == 0 && r.kr == 0 && r.address == at as u64
+    }
+
+    /// The title now shows all of these pages in order from `base`: title
+    /// buffers and windows in that range are this buffer, with nothing to
+    /// track, send up or copy back. [`unalias_region`] with `base` takes it
+    /// back.
+    pub fn publish(&self, base: usize) -> bool {
+        if base == 0 || base.checked_add(self.len).is_none() {
+            return false;
+        }
+        // SAFETY: `buffer` is alive.
+        let gpu = unsafe { self.buffer.GetGPUVirtualAddress() };
+        let registered = crate::shadow::try_register_aliased(crate::shadow::Shadow::new_aliased(
+            self.buffer.clone(),
+            self.data as *mut u8,
+            gpu,
+            base as u64,
+            self.len as u64,
+        ));
+        if registered {
+            crate::host::name(&self.buffer, || {
+                format!("aliased title heap {base:#x}+{:#x}", self.len)
+            });
+        }
+        registered
+    }
+
+    /// The title shows this buffer's pages from byte `offset` on at
+    /// `[at, at + len)`, through views remapped there (`VICTORY_UNIFIED`):
+    /// title buffers and windows in that range are this buffer, with nothing
+    /// to track, send up or copy back. False where the range is not inside
+    /// the buffer or overlaps memory used in place already.
+    /// [`unalias_region`] with `at` takes it back.
+    pub fn publish_view(&self, at: usize, offset: usize, len: usize) -> bool {
+        if at == 0
+            || len == 0
+            || !offset.is_multiple_of(4)
+            || offset.checked_add(len).is_none_or(|end| end > self.len)
+            || at.checked_add(len).is_none()
+        {
+            return false;
+        }
+        // SAFETY: `buffer` is alive.
+        let gpu = unsafe { self.buffer.GetGPUVirtualAddress() } + offset as u64;
+        crate::shadow::try_register_aliased(crate::shadow::Shadow::new_aliased_at(
+            self.buffer.clone(),
+            (self.data + offset) as *mut u8,
+            gpu,
+            at as u64,
+            len as u64,
+            offset as u64,
+        ))
+    }
 }
 
 /// Removes an aliased region registered at `base`.
@@ -695,6 +842,52 @@ mod tests {
         assert!(decide_enabled(None, true, false));
         assert!(!decide_enabled(None, false, false));
         assert!(!decide_enabled(None, true, true));
+    }
+
+    /// Renderer port 1: two title views remapped onto the pages out of the
+    /// buffer's order, then published: lookups give the aliased buffer, and
+    /// the GPU reads and writes the title's bytes through it.
+    #[test]
+    fn shared_pages_are_the_titles_views_and_the_gpus_buffer() {
+        if !enabled() {
+            return;
+        }
+        let Some(shared) = SharedPages::new(2 * PAGE) else {
+            return;
+        };
+        let device = crate::host::host().expect("host").device.clone();
+        // SAFETY: standalone allocation, replaced by the remap and freed at
+        // the end.
+        let title = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
+        assert!(!title.is_null());
+        // SAFETY: our own pages, each a page of the buffer.
+        unsafe {
+            assert!(shared.alias_view(title as usize + PAGE, PAGE, PAGE));
+            assert!(shared.alias_view(title as usize, 0, PAGE));
+            assert!(!shared.alias_view(title as usize, 2 * PAGE, PAGE), "past the buffer");
+            title.add(PAGE + 64).write_volatile(0x3c);
+        }
+        assert!(shared.publish(title as usize));
+        assert!(!shared.publish(title as usize), "published once");
+        let found = crate::shadow::find(title as u64 + PAGE as u64, 128).expect("aliased shadow");
+        assert!(found.is_aliased());
+        let got = gpu_read(&device, &shared.buffer, (PAGE + 64) as u64, 1);
+        assert_eq!(got, [0x3c]);
+        gpu_write(&device, &shared.buffer, 128, &[0x5a; 16]);
+        // SAFETY: mapped.
+        assert_eq!(unsafe { title.add(128).read_volatile() }, 0x5a);
+        assert!(unalias_region(title as usize));
+        drop(found);
+        // SAFETY: `title` was allocated with `VirtualAlloc`.
+        unsafe { VirtualFree(title.cast(), 0, MEM_RELEASE) };
     }
 
     #[test]
@@ -925,5 +1118,112 @@ mod tests {
         drop(shadow);
         // SAFETY: querying device health.
         assert!(unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// `VICTORY_UNIFIED`: views published at non-zero offsets of one
+    /// [`SharedPages`] buffer share physical pages with each other and the
+    /// GPU, expose exact `base()` / `offset()` / `gpu()` addresses, accept
+    /// `raw_pair_at` / `raw_view_at` at `shadow.base()`, and unalias
+    /// independently.
+    #[test]
+    fn shared_pages_publish_view_nonzero_offset_is_coherent() {
+        if !enabled() {
+            return;
+        }
+        let Some(shared) = SharedPages::new(4 * PAGE) else {
+            return;
+        };
+        let device = crate::host::host().expect("host").device.clone();
+        // SAFETY: two standalone allocations, replaced by remaps and freed below.
+        let alloc = |len: usize| unsafe {
+            let p = VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!p.is_null());
+            p
+        };
+        let view_a = alloc(2 * PAGE);
+        let view_b = alloc(PAGE);
+        // Validation guards.
+        assert!(!shared.publish_view(0, 0, PAGE), "null address");
+        assert!(!shared.publish_view(view_a as usize, 0, 0), "zero length");
+        assert!(!shared.publish_view(view_a as usize, 2, PAGE), "unaligned offset");
+        assert!(
+            !shared.publish_view(view_a as usize, 3 * PAGE, 2 * PAGE),
+            "past buffer end"
+        );
+        // Map view_a -> buffer[PAGE .. 3*PAGE], view_b -> buffer[2*PAGE .. 3*PAGE].
+        // SAFETY: owned VirtualAlloc ranges, remapped onto `shared`.
+        unsafe {
+            assert!(shared.alias_view(view_a as usize, PAGE, 2 * PAGE));
+            assert!(shared.alias_view(view_b as usize, 2 * PAGE, PAGE));
+        }
+        assert!(shared.publish_view(view_a as usize, PAGE, 2 * PAGE));
+        assert!(
+            !shared.publish_view(view_a as usize + PAGE, 2 * PAGE, PAGE),
+            "overlapping publish rejected"
+        );
+        assert!(shared.publish_view(view_b as usize, 2 * PAGE, PAGE));
+
+        let sha = crate::shadow::find(view_a as u64 + PAGE as u64, 64).expect("view_a shadow");
+        let shb = crate::shadow::find(view_b as u64, 64).expect("view_b shadow");
+        assert!(sha.is_aliased() && shb.is_aliased());
+        assert_eq!(sha.base(), PAGE as u64);
+        assert_eq!(shb.base(), (2 * PAGE) as u64);
+        assert_eq!(sha.offset(view_a as u64 + PAGE as u64 + 128), (2 * PAGE + 128) as u64);
+        assert_eq!(shb.offset(view_b as u64 + 128), (2 * PAGE + 128) as u64);
+        assert_eq!(
+            sha.gpu(view_a as u64 + PAGE as u64 + 128),
+            shb.gpu(view_b as u64 + 128),
+            "both aliased views resolve to the same GPU virtual address"
+        );
+        assert!(sha.clean() && shb.clean());
+        assert_eq!(sha.update(view_a as usize, 2 * PAGE), 0);
+        assert_eq!(sha.copy_back(view_a as usize, 2 * PAGE), 0);
+
+        // CPU write through view_a is immediately visible at view_b and on the GPU.
+        // SAFETY: mapped read-write.
+        unsafe {
+            view_a.add(PAGE + 64).write_volatile(0x6d);
+            assert_eq!(view_b.add(64).read_volatile(), 0x6d);
+        }
+        assert_eq!(
+            gpu_read(&device, &sha.buffer, sha.offset(view_a as u64 + PAGE as u64 + 64), 1),
+            [0x6d]
+        );
+
+        // GPU write at view_b's offset is immediately visible at both CPU views.
+        gpu_write(&device, &shb.buffer, shb.offset(view_b as u64 + 256), &[0x9e; 16]);
+        // SAFETY: mapped read-write.
+        unsafe {
+            assert_eq!(view_a.add(PAGE + 256).read_volatile(), 0x9e);
+            assert_eq!(view_b.add(256).read_volatile(), 0x9e);
+        }
+
+        // Non-zero base raw_view_at and raw_pair_at succeed cleanly on D3DMetal.
+        let heap = crate::descriptor::host::HostHeap::new(false, 16).expect("host heap");
+        let pair = heap.pair().expect("pair slot");
+        heap.raw_pair_at(pair, Some(&sha.buffer), sha.base(), sha.range().1);
+        let dyn_slot = heap.dynamic(1).expect("dynamic slot");
+        heap.raw_view_at(dyn_slot, Some(&shb.buffer), shb.base(), shb.range().1, true);
+        heap.free_pair(pair);
+        heap.release(dyn_slot, 1);
+
+        // Unaliasing view_a leaves view_b intact.
+        assert!(unalias_region(view_a as usize));
+        assert!(crate::shadow::find(view_a as u64, PAGE as u64).is_none_or(|s| !s.is_aliased()));
+        assert!(crate::shadow::find(view_b as u64, PAGE as u64).is_some_and(|s| s.is_aliased()));
+        assert!(unalias_region(view_b as usize));
+        drop((sha, shb));
+        // SAFETY: `VirtualAlloc` allocations freed after unalias.
+        unsafe {
+            VirtualFree(view_a.cast(), 0, MEM_RELEASE);
+            VirtualFree(view_b.cast(), 0, MEM_RELEASE);
+            assert!(device.GetDeviceRemovedReason().is_ok());
+        }
     }
 }

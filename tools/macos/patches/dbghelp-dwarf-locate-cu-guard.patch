@@ -1,0 +1,129 @@
+dbghelp: don't fault on rejected or malformed DWARF units.
+
+A title's watchdog writes to address 0 on purpose, and the crash reporter
+then asks dbghelp for symbols. VIctory's own PE (victory-diag.exe) has 1927
+DWARF 4 units and 33 DWARF 5 units (mingw's CRT, GCC 16), with 274,676
+DW_FORM_ref_addr attributes. dbghelp supports DWARF 2-4 by default, and
+dwarf2_parse_compilation_unit_head returned for the DWARF 5 units before it
+set ctx->section. dwarf2_locate_cu, run for every cross-unit reference,
+indexed module_ctx->sections[] with that uninitialized pool value and
+faulted (dwarf.c:2955, read of 0x97f2beb8), so the dump was lost.
+
+- ctx->section and ctx->status are set before any early return of the
+  head parser.
+- dwarf2_locate_cu skips rejected units (TRACE), null units and section
+  indices out of range (WARN), sections that are not mapped, and returns
+  NULL for a module context without sections.
+- With that fixed, 5 units of victory-diag.exe still faulted further in
+  (dwarf2_parse_subroutine_type, a garbage child pointer). Each unit's
+  parse now runs under __TRY/__EXCEPT_PAGE_FAULT, as msc.c does for PDB
+  streams: a unit that faults is dropped, the module keeps the rest.
+
+Checked with a dbghelp client under this Wine loading victory-diag.exe:
+stock dbghelp dies in dwarf2_locate_cu; patched, it loads 19,610 symbols
+(SymType 7) and resolves addresses in ~6 s, dropping 5 of 1960 units.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+--- a/dlls/dbghelp/dwarf.c
++++ b/dlls/dbghelp/dwarf.c
+@@ -39,6 +39,7 @@
+ #include "image_private.h"
+ 
+ #include "wine/debug.h"
++#include "wine/exception.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dbghelp_dwarf);
+ 
+@@ -2949,9 +2950,31 @@
+     unsigned i;
+     dwarf2_parse_context_t* ctx;
+     const BYTE* where;
++    if (!module_ctx || !module_ctx->sections)
++    {
++        WARN("No sections to look up ref 0x%Ix in\n", ref);
++        return NULL;
++    }
+     for (i = 0; i < module_ctx->unit_contexts.num_elts; ++i)
+     {
+         ctx = *(dwarf2_parse_context_t**)vector_at(&module_ctx->unit_contexts, i);
++        /* victory-macos: a unit whose head was rejected (UNIT_ERROR, e.g. a
++         * DWARF 5 CU while only 2-4 are supported) never had ctx->section
++         * set: it is uninitialized pool memory, and indexing sections[] with
++         * it faulted inside the crash reporter, losing the dump. */
++        if (!ctx || ctx->section >= section_max)
++        {
++            WARN("Skipping unit %u (%s) looking up ref 0x%Ix\n", i, ctx ? "bad section" : "null", ref);
++            continue;
++        }
++        if (ctx->status == UNIT_ERROR)
++        {
++            TRACE("Skipping rejected unit %u looking up ref 0x%Ix\n", i, ref);
++            continue;
++        }
++        if (!module_ctx->sections[ctx->section].address ||
++            module_ctx->sections[ctx->section].address == IMAGE_NO_MAP)
++            continue;
+         where = module_ctx->sections[ctx->section].address + ref;
+         if (where >= ctx->traverse_DIE.data && where < ctx->traverse_DIE.end_data)
+             return ctx;
+@@ -2970,6 +2993,10 @@
+     /* FIXME this is a temporary configuration while adding support for dwarf3&4 bits */
+     static LONG max_supported_dwarf_version = 0;
+ 
++    /* victory-macos: set before any early return, as dwarf2_locate_cu reads
++     * it for every unit, rejected ones included. */
++    ctx->section = section_debug;
++    ctx->status = UNIT_ERROR;
+     cu_length = dwarf2_parse_3264(mod_ctx, &ctx->head.offset_size);
+ 
+     ctx->traverse_DIE.data = mod_ctx->data;
+@@ -4194,6 +4221,29 @@
+     dwarf2_fini_section(&modfmt->u.dwarf2_info->debug_frame);
+     free(modfmt->u.dwarf2_info->cuheads);
+     HeapFree(GetProcessHeap(), 0, modfmt);
++}
++
++/* victory-macos: dbghelp runs inside crash reporters, after the process
++ * faulted on purpose (a title watchdog writes to 0). Malformed or
++ * unsupported DWARF (mixed DWARF 4/5 units, as mingw's CRT and Rust code
++ * give) made a unit's parse read garbage pointers, and the second fault
++ * killed the reporter before the dump was written. A unit that faults is
++ * dropped as if it failed to load, as msc.c does for PDB streams. */
++static BOOL dwarf2_parse_compilation_unit_guarded(dwarf2_parse_context_t* ctx)
++{
++    volatile BOOL ret = FALSE;
++    __TRY
++    {
++        ret = dwarf2_parse_compilation_unit(ctx);
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        WARN("page fault parsing DWARF unit at 0x%Ix, dropped\n", ctx->ref_offset);
++        ctx->status = UNIT_LOADED_FAIL;
++        ret = FALSE;
++    }
++    __ENDTRY
++    return ret;
+ }
+ 
+ static BOOL dwarf2_load_CU_module(dwarf2_parse_module_context_t* module_ctx, struct module* module,
+@@ -4224,14 +4274,16 @@
+         dwarf2_parse_compilation_unit_head(*punit_ctx, &mod_ctx);
+     }
+ 
+-    /* phase2: load content of all CU
++    /* phase2: load content of all CU (each under a page-fault guard: a
++     * fault in one drops that unit, not the whole lookup; see
++     * dwarf2_parse_compilation_unit_guarded)
+      * If this is a DWZ alternate module, don't load all debug_info at once
+      * wait for main module to ask for them (it's likely it won't need them all)
+      * Doing this can lead to a huge performance improvement.
+      */
+     if (!is_dwz)
+         for (i = 0; i < module_ctx->unit_contexts.num_elts; ++i)
+-            dwarf2_parse_compilation_unit(*(dwarf2_parse_context_t**)vector_at(&module_ctx->unit_contexts, i));
++            dwarf2_parse_compilation_unit_guarded(*(dwarf2_parse_context_t**)vector_at(&module_ctx->unit_contexts, i));
+ 
+     return TRUE;
+ }

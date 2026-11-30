@@ -153,7 +153,9 @@ fn lower(native: &NativeProgram) -> Result<HostShader, ShaderError> {
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })?;
     Ok(HostShader {
         stage: HwStage::Cs,

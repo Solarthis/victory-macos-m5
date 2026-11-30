@@ -102,6 +102,15 @@ pub(crate) enum Sym {
         lanes: u64,
         hi: u32,
     },
+    /// Low (`!high`) or high (`high`) 32 bits of the 64-bit float sum over
+    /// `lanes` of `mask ? f64(lo, hi) : 0.0`.
+    Red64F {
+        lo: Value,
+        hi: Value,
+        mask: Value,
+        lanes: u64,
+        high: bool,
+    },
 }
 
 /// What a value a section leaves holds in every lane.
@@ -113,6 +122,8 @@ pub(crate) enum Shape {
     Masked(Value, Value, u32),
     /// `op` over every lane.
     Active(Op, Value, Value, u32),
+    /// Low (`!high`) or high (`high`) 32 bits of the 64-bit float sum over every lane.
+    ActiveF64(Value, Value, Value, bool),
     /// `op` over the lanes below (`inclusive`: and including) each lane.
     Prefix(Op, Value, Value, u32, bool),
     /// [`Sym::Half`] over every lane: `op`, src, mask, identity, the lane
@@ -125,6 +136,10 @@ pub(crate) enum Shape {
 pub(crate) struct Section {
     pub end: usize,
     pub shapes: HashMap<Value, Shape>,
+    /// Of `shapes`, wave64 reductions only lanes 32 on hold, each read by
+    /// `v_readlane_b32` of one of those lanes alone: such a read gives the
+    /// reduction itself.
+    pub upper: Vec<Value>,
 }
 
 /// Every whole-wave section of `block`, by start index.
@@ -162,11 +177,47 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         let Some(end) = end else {
             break;
         };
-        let shapes = simulate(&insts[i + 1..end], wave, saved);
-        out.insert(i, Section { end, shapes });
+        let (mut shapes, upper) = simulate(&insts[i + 1..end], wave, saved);
+        let upper: Vec<Value> = upper
+            .into_iter()
+            .filter(|&(v, _)| read_in_upper_lanes(p, v, block, i, end))
+            .map(|(v, shape)| {
+                shapes.insert(v, shape);
+                v
+            })
+            .collect();
+        out.insert(i, Section { end, shapes, upper });
         i = end + 1;
     }
     out
+}
+
+/// Whether everything outside the section (`start..=end` of `block`) that
+/// reads `v` is a `v_readlane_b32` of a constant lane from 32 on.
+fn read_in_upper_lanes(p: &Program, v: Value, block: usize, start: usize, end: usize) -> bool {
+    let joined = p
+        .blocks
+        .iter()
+        .any(|b| b.phis.iter().any(|f| f.args.contains(&v)));
+    !joined
+        && p.blocks.iter().enumerate().all(|(b, other)| {
+            other.insts.iter().enumerate().all(|(i, inst)| {
+                if b == block && (start..=end).contains(&i) || !inst.reads.iter().any(|r| r.1 == v)
+                {
+                    return true;
+                }
+                let Fields::Valu(w) = &inst.fields else {
+                    return false;
+                };
+                let lane = match w.src.get(1) {
+                    Some(&Operand::Const(c)) => crate::resource::inline(c),
+                    Some(&Operand::Literal(x)) => Some(x),
+                    _ => None,
+                };
+                inst.name() == "v_readlane_b32"
+                    && lane.is_some_and(|l| (32..64).contains(&(l & 63)))
+            })
+        })
 }
 
 fn saved_code(inst: &Inst) -> u8 {
@@ -312,7 +363,14 @@ fn half(op: Op, a: Sym, b: Option<Sym>, old: Sym) -> Sym {
     }
 }
 
-fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
+/// The shapes of what the section writes, and apart from them the values
+/// whose lanes 32 on all hold one reduction over every lane (see
+/// [`Section::upper`]).
+fn simulate(
+    insts: &[Inst],
+    wave: u32,
+    saved: Value,
+) -> (HashMap<Value, Shape>, Vec<(Value, Shape)>) {
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -333,7 +391,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten();
             let Some(k) = lo else {
-                return shapes(vec, uni, wave);
+                return (shapes(vec, uni, wave), Vec::new());
             };
             exec = (if name == "s_mov_b64" {
                 k
@@ -348,17 +406,32 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten()
             else {
-                return shapes(vec, uni, wave);
+                return (shapes(vec, uni, wave), Vec::new());
             };
             exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
             continue;
         }
-        if let Fields::Sop { src, .. } = &inst.fields {
+        if let Fields::Sop { dst, src, .. } = &inst.fields {
             if name.starts_with("s_and_b")
                 && src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if inst.read(Reg::S(code)).is_some_and(|v| masked.contains(&v))))
                 && let Some(&(_, w)) = inst.writes.iter().find(|w| matches!(w.0, Reg::S(_)))
             {
                 masked.push(w);
+            }
+            if name == "s_mov_b32"
+                && let (Some(Operand::Scalar { code: dc, .. }), Some(s0)) = (dst, src.first())
+                && *dc != NULL
+                && let Some(w) = inst.write(Reg::S(*dc))
+            {
+                let sym = match *s0 {
+                    Operand::Scalar { code, .. } if code != NULL => inst
+                        .read(Reg::S(code))
+                        .map_or(Sym::Unknown, |x| uni.get(&x).copied().unwrap_or(Sym::Uni(x))),
+                    Operand::Const(c) => crate::resource::inline(c).map_or(Sym::Unknown, Sym::K),
+                    Operand::Literal(x) => Sym::K(x),
+                    _ => Sym::Unknown,
+                };
+                uni.insert(w, sym);
             }
             for &(_, w) in &inst.writes {
                 uni.entry(w).or_insert(Sym::Unknown);
@@ -419,6 +492,130 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                     .unwrap_or(Sym::Unknown);
                 uni.insert(w, s);
             }
+            continue;
+        }
+        if name == "v_add_f64"
+            && !modifiers
+            && v.dpp.is_none()
+            && let Some(Operand::Vector { reg: dreg, .. }) = v.dst
+            && let (Some(dst_lo), Some(dst_hi)) =
+                (inst.write(Reg::V(dreg)), inst.write(Reg::V(dreg + 1)))
+        {
+            let pair_lanes = |op: Option<&Operand>| -> Option<(Vec<Sym>, Vec<Sym>)> {
+                match *op? {
+                    Operand::Vector { reg, .. } => Some((
+                        lanes(&Operand::Vector { reg, dwords: 1 }, &vec, &uni),
+                        lanes(
+                            &Operand::Vector {
+                                reg: reg + 1,
+                                dwords: 1,
+                            },
+                            &vec,
+                            &uni,
+                        ),
+                    )),
+                    Operand::Scalar { code, .. } if code != NULL => Some((
+                        lanes(&Operand::Scalar { code, dwords: 1 }, &vec, &uni),
+                        lanes(
+                            &Operand::Scalar {
+                                code: code + 1,
+                                dwords: 1,
+                            },
+                            &vec,
+                            &uni,
+                        ),
+                    )),
+                    _ => None,
+                }
+            };
+            let old_lo = lanes(
+                &Operand::Vector {
+                    reg: dreg,
+                    dwords: 1,
+                },
+                &vec,
+                &uni,
+            );
+            let old_hi = lanes(
+                &Operand::Vector {
+                    reg: dreg + 1,
+                    dwords: 1,
+                },
+                &vec,
+                &uni,
+            );
+            let f64_term = |lo_s: Sym, hi_s: Sym| -> Option<(Value, Value, Value, u64)> {
+                match (lo_s, hi_s) {
+                    (
+                        Sym::Red {
+                            op: None,
+                            src: lo,
+                            mask: ml,
+                            ident: 0,
+                            lanes: ll,
+                        },
+                        Sym::Red {
+                            op: None,
+                            src: hi,
+                            mask: mh,
+                            ident: 0,
+                            lanes: lh,
+                        },
+                    ) if ml == mh && ll == lh => Some((lo, hi, ml, ll)),
+                    (
+                        Sym::Red64F {
+                            lo: lo1,
+                            hi: hi1,
+                            mask: m1,
+                            lanes: l1,
+                            high: false,
+                        },
+                        Sym::Red64F {
+                            lo: lo2,
+                            hi: hi2,
+                            mask: m2,
+                            lanes: l2,
+                            high: true,
+                        },
+                    ) if (lo1, hi1, m1, l1) == (lo2, hi2, m2, l2) => Some((lo1, hi1, m1, l1)),
+                    _ => None,
+                }
+            };
+            let mut out_lo = vec![Sym::Unknown; wave as usize];
+            let mut out_hi = vec![Sym::Unknown; wave as usize];
+            if let (Some((alo, ahi)), Some((blo, bhi))) =
+                (pair_lanes(v.src.first()), pair_lanes(v.src.get(1)))
+            {
+                for l in 0..wave as usize {
+                    let (rl, rh) = match (f64_term(alo[l], ahi[l]), f64_term(blo[l], bhi[l])) {
+                        (Some((lo1, hi1, m1, la)), Some((lo2, hi2, m2, lb)))
+                            if (lo1, hi1, m1) == (lo2, hi2, m2) && la & lb == 0 =>
+                        {
+                            (
+                                Sym::Red64F {
+                                    lo: lo1,
+                                    hi: hi1,
+                                    mask: m1,
+                                    lanes: la | lb,
+                                    high: false,
+                                },
+                                Sym::Red64F {
+                                    lo: lo1,
+                                    hi: hi1,
+                                    mask: m1,
+                                    lanes: la | lb,
+                                    high: true,
+                                },
+                            )
+                        }
+                        _ => (Sym::Unknown, Sym::Unknown),
+                    };
+                    out_lo[l] = if exec >> l & 1 != 0 { rl } else { old_lo[l] };
+                    out_hi[l] = if exec >> l & 1 != 0 { rh } else { old_hi[l] };
+                }
+            }
+            vec.insert(dst_lo, out_lo);
+            vec.insert(dst_hi, out_hi);
             continue;
         }
         let Some(Operand::Vector { reg: dreg, .. }) = v.dst else {
@@ -582,7 +779,28 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             .collect();
         vec.insert(dst, merged);
     }
-    shapes(vec, uni, wave)
+    let upper = vec
+        .iter()
+        .filter_map(|(&v, lanes)| {
+            if wave != 64 || per_lane(lanes, u64::MAX).is_some() {
+                return None;
+            }
+            let high = lanes[32];
+            match high {
+                Sym::Red {
+                    op: Some(op),
+                    src,
+                    mask,
+                    ident,
+                    lanes: set,
+                } if set == u64::MAX && lanes[32..].iter().all(|&s| s == high) => {
+                    Some((v, Shape::Active(op, src, mask, ident)))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    (shapes(vec, uni, wave), upper)
 }
 
 fn constant(inst: &Inst) -> Option<u64> {
@@ -636,6 +854,13 @@ fn shapes(
             lanes,
             hi,
         } if lanes == all => Some(Shape::Half(op, src, mask, ident, hi)),
+        Sym::Red64F {
+            lo,
+            hi,
+            mask,
+            lanes,
+            high,
+        } if lanes == all => Some(Shape::ActiveF64(lo, hi, mask, high)),
         _ => None,
     };
     for (v, s) in uni {
@@ -1088,6 +1313,53 @@ mod tests {
         for c in 240..=248u16 {
             let (shape, _, _) = run(c);
             assert_eq!(shape, None, "inline float const {c} was treated as identity");
+        }
+    }
+
+    /// A wave64 OR as the console compiler expands it leaves the whole
+    /// reduction in lanes 32 on only: it is taken as one where every read
+    /// outside the section is of such a lane.
+    #[test]
+    fn an_upper_lane_reduction_is_one_only_where_those_lanes_are_read() {
+        for (lane, taken) in [(0x0001_7F3E, true), (0x0001_3F3E, false)] {
+            let words: [u32; 24] = [
+                0xBE88_25C1, // s_or_saveexec_b64 s[8:9], -1
+                0xD501_003E,
+                0x0022_0080, // v_cndmask_b32 v62, 0, v0, s[8:9]
+                0x387C_7CFA,
+                0xFF04_B13E, // v_or_b32 v62, v62, v62 quad_perm:[1,0,3,2] fi:1
+                0x387C_7CFA,
+                0xFF04_4E3E, // v_or_b32 v62, v62, v62 quad_perm:[2,3,0,1] fi:1
+                0x387C_7CFA,
+                0xFF05_413E, // v_or_b32 v62, v62, v62 row_half_mirror fi:1
+                0x387C_7CFA,
+                0xFF05_403E, // v_or_b32 v62, v62, v62 row_mirror fi:1
+                0xD778_003F,
+                0x0201_013E, // v_permlanex16_b32 v63, v62, 0, 0
+                0x387C_7F3E, // v_or_b32 v62, v62, v63
+                0xD760_0016,
+                0x0001_013E, // v_readlane_b32 s22, v62, 0
+                0x387C_7C16, // v_or_b32 v62, s22, v62
+                0xBEFE_0408, // s_mov_b64 exec, s[8:9]
+                0xD760_0016,
+                lane,        // v_readlane_b32 s22, v62, 63 or 31
+                0x7E04_0216, // v_mov_b32 v2, s22
+                0xBF80_0000,
+                0xBF80_0000,
+                0xBF81_0000, // s_endpgm
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = crate::ir::build(&code, true, 64).expect("ir::build");
+            let found = sections(&p, 0);
+            let section = &found[&0];
+            assert_eq!(section.upper.len(), usize::from(taken), "{lane:#x}");
+            for v in &section.upper {
+                assert!(
+                    matches!(section.shapes[v], Shape::Active(Op::Or, ..)),
+                    "{:?}",
+                    section.shapes[v]
+                );
+            }
         }
     }
 }

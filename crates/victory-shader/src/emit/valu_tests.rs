@@ -156,7 +156,9 @@ fn lower_valu_cs(native: &NativeProgram) -> Result<HostShader, crate::ShaderErro
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })?;
 
     let shader = HostShader {
@@ -1752,7 +1754,9 @@ fn lower_cs32_with(
         bias_as_gradients: super::host::under_wine(),
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })
     .expect("lower");
     let shader = HostShader {

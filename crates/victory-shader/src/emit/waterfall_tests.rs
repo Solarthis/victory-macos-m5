@@ -75,7 +75,9 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         bias_as_gradients: false,
         host_wave32: false,
         narrow_waves: false,
+        rt_miss: false,
         view_marks: false,
+        mac: Default::default(),
     })
     .expect("lower");
     // One access with each lane's own heap index, no wave operation.

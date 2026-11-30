@@ -7,7 +7,7 @@
 # build/deps folder of the Minecraft Bedrock macOS setup.
 #
 # The patches in tools/macos/patches are applied to the source. A Wine that
-# is already installed gets only its server and ntdll rebuilt (see below), and
+# is already installed gets only its server, ntdll and dbghelp rebuilt (see below), and
 #   tools/macos/build-crossover-wine.sh --stamp
 # prints the stamp of the patches that setup.sh compares with the install's.
 set -eu
@@ -77,14 +77,24 @@ if ! grep -q 'victory-macos fallback' "$VK"; then
 fi
 
 # An installed Wine has D3DMetal's DLLs copied over Wine's own, and make
-# install would put Wine's back. So it gets only its server and ntdll's Unix
-# library rebuilt, which D3DMetal does not replace. That is enough while the
-# patches change nothing but those.
+# install would put Wine's back. So it gets only its server, ntdll's Unix
+# library and dbghelp rebuilt, which D3DMetal does not replace. That is
+# enough while the patches change nothing but those.
 installed=0
 if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
-  outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | grep -v -e '^server/' -e '^dlls/ntdll/unix/' || true))
+  outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/dbghelp/' || true))
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
+fi
+
+# Upgrade the earlier unconditional view-tree patch before applying the gated
+# version. Do not touch a source tree that already has the new version.
+viewtree="${0:A:h}/patches/wineserver-view-tree.patch"
+old_viewtree="${0:A:h}/legacy/wineserver-view-tree.patch"
+if ! patch -d "$SRC" -p1 -R -f -s --dry-run < "$viewtree" > /dev/null 2>&1 &&
+   patch -d "$SRC" -p1 -R -f -s --dry-run < "$old_viewtree" > /dev/null 2>&1; then
+  echo "upgrading the wineserver view-tree patch"
+  patch -d "$SRC" -p1 -R -f -s < "$old_viewtree"
 fi
 
 # Each patch goes in once: one that already reverses cleanly is in. A patch
@@ -120,10 +130,11 @@ if [[ ! -f Makefile ]]; then
     --without-ffmpeg > configure.log 2>&1 || { tail -20 configure.log; exit 1; }
 fi
 if (( installed )); then
-  echo "rebuilding the server and ntdll of the installed CrossOver Wine"
-  x86 make -j"$(sysctl -n hw.ncpu)" server/wineserver dlls/ntdll/ntdll.so > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
+  echo "rebuilding the server, ntdll and dbghelp of the installed CrossOver Wine"
+  x86 make -j"$(sysctl -n hw.ncpu)" server/wineserver dlls/ntdll/ntdll.so dlls/dbghelp/x86_64-windows/dbghelp.dll > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
   install -m 755 server/wineserver "$PREFIX/bin/wineserver"
   install -m 755 dlls/ntdll/ntdll.so "$PREFIX/lib/wine/x86_64-unix/ntdll.so"
+  install -m 644 dlls/dbghelp/x86_64-windows/dbghelp.dll "$PREFIX/lib/wine/x86_64-windows/dbghelp.dll"
 else
   echo "building CrossOver Wine"
   x86 make -j"$(sysctl -n hw.ncpu)" > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }

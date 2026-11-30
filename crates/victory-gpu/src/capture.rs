@@ -62,15 +62,18 @@ pub(crate) fn wanted(n: u64) -> bool {
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
 pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+    save_as(&format!("frame-{n}"), width, height, pitch, bgra, false, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size (every
+/// other pixel of every other row, values as they are), with their alpha if
+/// `alpha`.
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, alpha: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    // Filter byte 0 per row, then RGB(A) of every other pixel of every other row.
+    let channels = if alpha { 4 } else { 3 };
+    let mut raw = Vec::with_capacity((w as usize * channels + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
         let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
@@ -81,13 +84,17 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             } else {
                 raw.extend_from_slice(p);
             }
+            if alpha {
+                raw.push(row[(2 * x).min(width as usize - 1) * 4 + 3]);
+            }
         }
     }
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut header = Vec::new();
     header.extend(w.to_be_bytes());
     header.extend(h.to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    // 8 bits, RGB or RGBA.
+    header.extend([8, if alpha { 6 } else { 2 }, 0, 0, 0]);
     chunk(&mut png, b"IHDR", &header);
     chunk(
         &mut png,
@@ -195,16 +202,45 @@ pub(crate) fn read_back(
     }
 }
 
+/// Saves plane `i` of a presented frame, read back by [`read_back`], as
+/// `frame-<n>-plane-<i>.png` with its alpha (8-bit color only).
+pub(crate) fn save_plane(
+    frame: u64,
+    i: usize,
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    read_rows(buffer, footprint, |width, height, pitch, bgra, rows| {
+        save_as(&format!("frame-{frame}-plane-{i}"), width, height, pitch, bgra, true, rows);
+    });
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    read_rows(buffer, footprint, |width, height, pitch, bgra, rows| {
+        save(frame, width, height, pitch, bgra, rows);
+    });
+}
+
+/// Hands the rows of an 8-bit color texture read back by [`read_back`] to
+/// `with` (width, height, pitch, whether BGRA, rows).
+fn read_rows(
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    with: impl FnOnce(u32, u32, usize, bool, &[u8]),
+) {
     let f = footprint.Footprint;
     let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS
+        | DXGI_FORMAT_B8G8R8A8_UNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
         other => {
             tracing::warn!(format = other.0, "frame not saved: not 8-bit color");
             return;
@@ -219,7 +255,7 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        with(f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
     }
 }
@@ -582,7 +618,7 @@ fn dump_one(
             if rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]) {
                 name.push_str("-black");
             }
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, false, &rgba);
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }

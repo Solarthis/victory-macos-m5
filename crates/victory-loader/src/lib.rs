@@ -21,14 +21,23 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+pub mod clzero;
 #[cfg(windows)]
 mod crash;
+pub mod fixed_clock;
+pub(crate) mod length;
 pub mod masked;
 pub mod wide;
+pub mod frame_rate;
 #[cfg(windows)]
 mod patch;
+pub mod gc_delay;
+pub mod gc_guard;
+pub mod pool_delay;
+pub mod pools;
 pub mod prepare;
 pub(crate) mod publish;
+pub mod srl_budget;
 pub mod resolution;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -47,7 +56,7 @@ pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, report_crashes,
-    report_unhandled,
+    report_unhandled, step_over_full_pools, trap_counts,
 };
 #[cfg(windows)]
 pub use patch::patch_code;

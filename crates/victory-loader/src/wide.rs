@@ -202,6 +202,42 @@ fn parse(line: &str) -> Option<(u32, usize, Vec<Piece>, Route)> {
         .then_some((rva, total, pieces, route))
 }
 
+/// Appends the instructions `code`, which run at address `from`, to the
+/// trampoline `c`, whose first byte is at `at`.
+///
+/// The list was made from the title's file, but the loader has rewritten the
+/// mapped code since: a load of the TLS array (`mov r64, gs:[0x58]`) is a
+/// relative call to a thunk there ([`crate::tls`]), and a masked store a
+/// relative jump ([`crate::masked`]). Copied as they were, the call at
+/// rva 0x1a5ec31 of Grand Theft Auto VI went 90 MB astray into zeroed
+/// memory (the title thread that ran it died reading its `rax`). A `call`
+/// or `jmp` with a 32-bit displacement is re-aimed from its new place; a
+/// short or conditional branch refuses the site, as nothing writes one.
+fn relocate(c: &mut Vec<u8>, code: &[u8], from: u64, at: u64) -> Option<()> {
+    let mut i = 0;
+    while i < code.len() {
+        let n = crate::length::length(&code[i..])?;
+        let b = code.get(i..i + n)?;
+        let op = b.iter().position(|&x| {
+            !matches!(x, 0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3)
+        })?;
+        match b[op] {
+            0xe8 | 0xe9 if n == op + 5 => {
+                let old = i32::from_le_bytes(b[op + 1..].try_into().ok()?);
+                let target = (from + (i + n) as u64) as i64 + i64::from(old);
+                let next = at as i64 + (c.len() + n) as i64;
+                c.extend_from_slice(&b[..=op]);
+                c.extend_from_slice(&i32::try_from(target - next).ok()?.to_le_bytes());
+            }
+            0x70..=0x7f | 0xe0..=0xe3 | 0xe8 | 0xe9 | 0xeb => return None,
+            0x0f if matches!(b.get(op + 1), Some(0x80..=0x8f)) => return None,
+            _ => c.extend_from_slice(b),
+        }
+        i += n;
+    }
+    Some(())
+}
+
 /// The trampoline for one site, its first byte at `at`; `code` the image's bytes at the site.
 fn trampoline(
     base: u64,
@@ -228,7 +264,7 @@ fn trampoline(
                 if b.iter().all(|&x| x == 0xcc) {
                     return None;
                 }
-                c.extend_from_slice(b);
+                relocate(&mut c, b, site + off as u64, at)?;
                 off += n;
             }
             Piece::Cond(n, cc, target) => {
@@ -467,6 +503,26 @@ mod tests {
             &c[10..],
             &[0xc4, 0x63, 0x7d, 0x19, 0x8c, 0xc8, 0x50, 0, 0, 0, 1]
         );
+    }
+
+    #[test]
+    fn copied_calls_keep_their_target() {
+        // call +0x1000 ; nop4 (a redirected TLS load), moved 64 MiB down.
+        let code = [0xe8, 0x00, 0x10, 0, 0, 0x0f, 0x1f, 0x40, 0x00];
+        let (from, at) = (0x6fff_f000_0000u64, 0x6fff_f000_0000u64 - (64 << 20));
+        let mut c = vec![0x90];
+        relocate(&mut c, &code, from, at).unwrap();
+        assert_eq!(c[1], 0xe8);
+        let rel = i32::from_le_bytes(c[2..6].try_into().unwrap());
+        assert_eq!((at + 6) as i64 + i64::from(rel), from as i64 + 5 + 0x1000);
+        assert_eq!(&c[6..], &code[5..]);
+        // Short branches have no room to be re-aimed.
+        assert!(relocate(&mut Vec::new(), &[0xeb, 0x02], from, at).is_none());
+        // Anything else is copied as it is: mov rax, gs:[0x58].
+        let load = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0, 0, 0];
+        let mut c = Vec::new();
+        relocate(&mut c, &load, from, at).unwrap();
+        assert_eq!(c, load);
     }
 
     #[test]

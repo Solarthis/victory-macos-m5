@@ -74,8 +74,112 @@ pub(crate) struct Shader {
     /// (`VICTORY_SPILL_SHADERS`, [`spill`]).
     #[cfg(windows)]
     spilled: OnceLock<[u8; 32]>,
+    /// Resolves screen-probe indirect diffuse light ([`crate::ambient`]).
+    #[cfg(windows)]
+    pub(crate) resolves_light: bool,
+    /// Draws the reflection sky dome ([`crate::ambient::SKY`]).
+    #[cfg(windows)]
+    pub(crate) draws_sky: bool,
+    /// Writes reflections for the last time in a frame ([`crate::ambient::REFLECTED`]).
+    #[cfg(windows)]
+    pub(crate) ends_reflections: bool,
+    /// Keeps the light visible surfaces send out ([`crate::ambient_estimate_set::RADIANCE_PROGRAM`]).
+    #[cfg(windows)]
+    pub(crate) caches_radiance: bool,
+    /// Adds local lights to the inscattering volume ([`crate::ambient_estimate_set::AIR_PROGRAM`]).
+    #[cfg(windows)]
+    pub(crate) scatters_air: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// What it does for rays alone ([`RayOnly::of`]).
+    rays: RayOnly,
+}
+
+/// A compute program that only serves rays, which with every ray a miss
+/// (`VICTORY_RT_MISS=1`) is left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RayOnly {
+    No,
+    /// One of the title's `bvh_skinning` programs: they pose every animated
+    /// mesh once more, only for the ray-tracing structures.
+    Skinning,
+    /// A stage of the ray-tracing structure builder (`XboxBvhBuilder.dll`).
+    Builder,
+}
+
+impl RayOnly {
+    /// Of a container of stage `stage`. The skinning programs are known by
+    /// their entry point's name, the effect's not being in the container:
+    /// all 30 named `CSComputeSkinning*` in Grand Theft Auto VI's shader
+    /// file are `bvh_skinning`'s (the picture's own skinning is
+    /// `CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*` and the cloth's).
+    /// The builder's are known by their spilled user data
+    /// ([`NativeProgram::spills_user_data`](victory_shader::NativeProgram)).
+    fn of(stage: &str, bytes: &[u8]) -> RayOnly {
+        use victory_shader::{Container, FourCC};
+        const SKINNING: &[u8] = b"CSComputeSkinning";
+        if stage != "compute" {
+            return RayOnly::No;
+        }
+        if bytes.windows(SKINNING.len()).any(|w| w == SKINNING) {
+            return RayOnly::Skinning;
+        }
+        let spills = Container::parse(bytes).ok().is_some_and(|c| {
+            c.part(FourCC::DXIL)
+                .or(c.part(FourCC::ACCC))
+                .and_then(|part| victory_shader::native_programs(part.data).ok())
+                .is_some_and(|programs| programs.iter().any(|p| p.spills_user_data()))
+        });
+        if spills { RayOnly::Builder } else { RayOnly::No }
+    }
+
+    /// Whether dispatches of this kind are left out, with the rays missing
+    /// or not, `VICTORY_BVH_BUILDER` and `VICTORY_RT_SKIN` as given: the
+    /// builder rests unless asked to run (its stages run all or none), and
+    /// the skinning with it unless asked, never while the builder runs and
+    /// reads what it writes.
+    fn left_out(self, miss: bool, builder: Option<&str>, skin: Option<&str>) -> bool {
+        let rests = miss && builder != Some("1");
+        match self {
+            RayOnly::No => false,
+            RayOnly::Builder => rests,
+            RayOnly::Skinning => rests && skin != Some("1"),
+        }
+    }
+}
+
+/// Whether a dispatch of the title's pipeline `this` is left out because only
+/// rays would read what it writes, and every ray misses ([`RayOnly`]).
+/// Counted (diagnostics) and logged once a kind.
+#[cfg(windows)]
+pub(crate) fn left_out_for_rays(this: This) -> bool {
+    if this.is_null() || !crate::shader_cache::rt_miss() {
+        return false;
+    }
+    static SWITCHES: OnceLock<[bool; 2]> = OnceLock::new();
+    let [skinning, builder] = *SWITCHES.get_or_init(|| {
+        let var = |name| std::env::var(name).ok();
+        let (b, s) = (var("VICTORY_BVH_BUILDER"), var("VICTORY_RT_SKIN"));
+        let out = [RayOnly::Skinning, RayOnly::Builder].map(|k| k.left_out(true, b.as_deref(), s.as_deref()));
+        tracing::info!(
+            skinning = out[0],
+            builder = out[1],
+            "every ray misses (VICTORY_RT_MISS): passes that only serve rays left out (VICTORY_RT_SKIN=1 runs the skinning, VICTORY_BVH_BUILDER=1 the structure builder and the skinning)"
+        );
+        out
+    });
+    let kind = pipeline(this).shaders.iter().map(|s| s.rays).find(|&k| k != RayOnly::No);
+    let out = match kind {
+        Some(RayOnly::Skinning) => skinning,
+        Some(RayOnly::Builder) => builder,
+        _ => false,
+    };
+    #[cfg(feature = "diagnostics")]
+    if out {
+        use crate::copystat::{C, add};
+        add(if kind == Some(RayOnly::Skinning) { C::RaySkinningSkipped } else { C::RayBuilderSkipped }, 1);
+    }
+    out
 }
 
 impl std::fmt::Debug for Shader {
@@ -176,7 +280,35 @@ impl Shader {
             #[cfg(windows)]
             spilled: OnceLock::new(),
             #[cfg(windows)]
+            resolves_light: bytes
+                .windows(crate::ambient::PROGRAM.len())
+                .any(|w| w == crate::ambient::PROGRAM),
+            #[cfg(windows)]
+            draws_sky: bytes
+                .windows(crate::ambient::SKY.len())
+                .any(|w| w == crate::ambient::SKY),
+            #[cfg(windows)]
+            ends_reflections: bytes
+                .windows(crate::ambient::REFLECTED.len())
+                .any(|w| w == crate::ambient::REFLECTED),
+            #[cfg(windows)]
+            caches_radiance: crate::ambient_estimate::on()
+                && bytes
+                    .windows(crate::ambient_estimate_set::RADIANCE_PROGRAM.len())
+                    .any(|w| w == crate::ambient_estimate_set::RADIANCE_PROGRAM),
+            #[cfg(windows)]
+            scatters_air: crate::ambient_estimate::on()
+                && bytes
+                    .windows(crate::ambient_estimate_set::AIR_PROGRAM.len())
+                    .any(|w| w == crate::ambient_estimate_set::AIR_PROGRAM),
+            #[cfg(windows)]
             translated: OnceLock::new(),
+            // Looked at only with the switch on: the title makes tens of
+            // thousands of containers.
+            #[cfg(windows)]
+            rays: if crate::shader_cache::rt_miss() { RayOnly::of(stage, bytes) } else { RayOnly::No },
+            #[cfg(not(windows))]
+            rays: RayOnly::No,
         }
     }
 
@@ -193,6 +325,10 @@ impl Shader {
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
     pub(crate) used: Vec<victory_shader::UsedResource>,
+    /// A compute program's dispatch settings (its group size, and whether
+    /// it reads its group's id at all), for the dispatch census
+    /// (`crate::dispatch_census`); None for other stages.
+    pub(crate) compute: Option<victory_shader::native::ComputeIo>,
 }
 
 #[cfg(windows)]
@@ -216,9 +352,9 @@ impl Shader {
                     let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
                         self.stage == "pixel"
                             || (self.stage == "mesh"
-                                && victory_shader::emit::mesh_outputs(&t.host.dxil)
-                                    .is_some_and(|o| {
-                                        o.bytes() > victory_shader::emit::METAL_MESH_OUTPUT_BYTES
+                                && victory_shader::emit::metal_mesh_output_bytes(&t.host.dxil)
+                                    .is_some_and(|bytes| {
+                                        bytes > victory_shader::emit::METAL_MESH_OUTPUT_BYTES
                                     }))
                     });
                     if !keep {
@@ -313,7 +449,7 @@ fn with_resources(
 ) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let used = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+    let (used, compute) = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => victory_shader::native_programs(part.data)
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -323,11 +459,17 @@ fn with_resources(
                     HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
                 )
             })
-            .map(|p| p.used)
+            .map(|p| {
+                let compute = match p.io {
+                    victory_shader::native::StageIo::Cs(io) => Some(io),
+                    _ => None,
+                };
+                (p.used, compute)
+            })
             .unwrap_or_default(),
-        None => Vec::new(),
+        None => (Vec::new(), None),
     };
-    Ok(Translated { host, used })
+    Ok(Translated { host, used, compute })
 }
 
 #[cfg(windows)]
@@ -376,14 +518,20 @@ impl Shader {
             size: self.size,
             container: Mutex::new(Vec::new()),
             spilled: OnceLock::new(),
+            resolves_light: self.resolves_light,
+            draws_sky: self.draws_sky,
+            ends_reflections: self.ends_reflections,
+            caches_radiance: self.caches_radiance,
+            scatters_air: self.scatters_air,
             translated: cell,
+            rays: self.rays,
         })
     }
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (if any)
-/// so arbitrary mesh outputs unread by the pixel shader are pruned under
-/// Metal's 32 KiB mesh output limit (`victory_shader::emit::METAL_MESH_OUTPUT_BYTES`).
+/// so pruning and packing linked channels can fit Metal's 32 KiB mesh
+/// output limit (`victory_shader::emit::METAL_MESH_OUTPUT_BYTES`).
 #[cfg(windows)]
 pub(crate) fn translate_linked(
     ms: &Shader,
@@ -419,16 +567,18 @@ pub(crate) fn translate_linked(
         options,
     ) {
         Ok((ms_host, ps_host)) => {
-            let ms_bytes = victory_shader::emit::mesh_outputs(&ms_host.dxil).map(|o| o.bytes());
+            let ms_bytes = victory_shader::emit::metal_mesh_output_bytes(&ms_host.dxil);
             let ms_used = ms.translated()?.used.clone();
             let mesh = ms.with_translation(Translated {
                 host: ms_host,
                 used: ms_used,
+                compute: None,
             });
             let pixel = match (ps, ps_host) {
                 (Some(p), Some(host)) => Some(p.with_translation(Translated {
                     host,
                     used: p.translated()?.used.clone(),
+                    compute: None,
                 })),
                 _ => None,
             };
@@ -845,6 +995,9 @@ pub(crate) mod host;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod screen;
 #[cfg(all(test, windows, feature = "diagnostics"))]
 mod placed_uav_tests;
 
@@ -1194,3 +1347,33 @@ mod tests {
 
 #[cfg(all(test, windows))]
 mod depth_bounds_test;
+
+#[cfg(test)]
+mod ray_only_tests {
+    use super::RayOnly;
+
+    #[test]
+    fn the_skinning_for_rays_is_known_by_its_entry_points_name() {
+        let named = |name: &str| RayOnly::of("compute", format!("..\0{name}\0..").as_bytes());
+        assert_eq!(named("CSComputeSkinningRigidVelocity_1c34db0a_Wrapped"), RayOnly::Skinning);
+        // The picture's own skinning is named otherwise.
+        for name in ["CS_PedStandardSkinning_3_00aa11bb_Wrapped", "CS_PosOnlyLodSkinning_1", "computeclothSkinning"] {
+            assert_eq!(named(name), RayOnly::No, "{name}");
+        }
+        assert_eq!(RayOnly::of("vertex", b"CSComputeSkinning"), RayOnly::No);
+    }
+
+    /// With rays missing the builder rests and the skinning with it; the
+    /// skinning never rests while the builder runs, which reads it.
+    #[test]
+    fn ray_only_passes_are_left_out_only_with_every_ray_a_miss() {
+        use RayOnly::{Builder, No, Skinning};
+        let out = |miss, builder, skin| [No, Builder, Skinning].map(|k| k.left_out(miss, builder, skin));
+        assert_eq!(out(false, None, None), [false; 3]);
+        assert_eq!(out(true, None, None), [false, true, true]);
+        assert_eq!(out(true, Some("0"), Some("0")), [false, true, true]);
+        assert_eq!(out(true, None, Some("1")), [false, true, false]);
+        assert_eq!(out(true, Some("1"), None), [false; 3]);
+        assert_eq!(out(true, Some("1"), Some("0")), [false; 3]);
+    }
+}

@@ -1171,6 +1171,19 @@ mod tests {
             })
         };
         assert_ne!(umax(true), umax(false));
+        // Missing rays translate differently, with the workarounds or none.
+        for workarounds in [false, true] {
+            let miss = |on| {
+                translation_build(victory_shader::emit::Options {
+                    atomic_locks: workarounds,
+                    bias_as_gradients: false,
+                    narrow_waves: false,
+                    rt_miss: on,
+                    ..options
+                })
+            };
+            assert_ne!(miss(true), miss(false), "workarounds {workarounds}");
+        }
         assert_eq!(
             tag(b"library"),
             current(

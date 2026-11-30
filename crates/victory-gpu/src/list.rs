@@ -134,16 +134,27 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// is a host GPU.
 #[cfg(windows)]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+    let Some(list) = segment_list(this) else { return };
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
 /// The host list a title list's calls record into (its current segment),
-/// if there is a host GPU.
+/// if there is a host GPU, for a title command that does not go through
+/// the list's draw state ([`with_state`]): noted as one
+/// ([`crate::host::HostList::note_command`]), so that a dispatch after it
+/// binds afresh (`VICTORY_DISPATCH_MERGE`).
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = segment_list(this)?;
+    list.note_command();
+    Some(list)
+}
+
+/// [`host_list`] without noting a command.
+#[cfg(windows)]
+fn segment_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -186,6 +197,40 @@ pub(crate) fn take_cuts() -> (u64, u64) {
     (CUTS.swap(0, Relaxed), EARLY_RESETS.swap(0, Relaxed))
 }
 
+/// Title lists cut at a copy that changes what their earlier commands read
+/// (`VICTORY_COPY_ORDER=split`, [`copy_into`]).
+#[cfg(windows)]
+static COPY_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Those cuts since the last call (the frame line).
+#[cfg(windows)]
+pub(crate) fn take_copy_cuts() -> u64 {
+    COPY_CUTS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The host list a title copy into `len` bytes at `dst` is recorded into,
+/// cutting the title list first when `VICTORY_COPY_ORDER=split` sees that
+/// an earlier command in the current host list reads overlapping bytes.
+#[cfg(windows)]
+fn copy_into<'a>(this: This, dst: *const u8, len: u64) -> Option<&'a crate::host::HostList> {
+    let current = host_list(this)?;
+    let (at, len) = (dst as usize, usize::try_from(len).unwrap_or(usize::MAX));
+    let into = match current.read_before(at, len).then(|| next_segment(this)).flatten() {
+        Some(next) => {
+            COPY_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            current.close();
+            // SAFETY: the title passes one of our lists.
+            let list = unsafe { &*this.cast::<List>() };
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).cut(next);
+            next.starts_after_copy();
+            next
+        }
+        None => current,
+    };
+    into.title_copies(at, len);
+    Some(into)
+}
+
 /// `Wait32BitValueX(address, comparison, reference, mask, flags)` and
 /// `Wait64BitValueX(address, comparison, reference, flags)`: the GPU waits
 /// until the value compares true. Recorded at the start of the current host
@@ -219,6 +264,28 @@ fn wait(this: This, wait: crate::hold::ValueWait) {
     #[cfg(not(windows))]
     let _ = (this, wait);
 }
+
+/// Moves a title list's recording on to its next host list, as a wait
+/// after commands does but with nothing to wait for, so that an indirect
+/// execution's clamp runs in that list's prelude
+/// (`crate::draw::State::clamp_cut_wanted`): that host list.
+#[cfg(windows)]
+fn cut_for_clamp<'a>(
+    this: This,
+    current: &crate::host::HostList,
+    state: &mut crate::draw::State,
+) -> Option<&'a crate::host::HostList> {
+    let next = next_segment(this)?;
+    CLAMP_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::drawcost::add(crate::drawcost::K::ClampCuts, 1);
+    current.close();
+    state.cut(next);
+    Some(next)
+}
+
+/// Host lists cut for indirect clamps ([`cut_for_clamp`]).
+#[cfg(windows)]
+static CLAMP_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Moves a title list's recording on to its next host list (made, or one
 /// it held since an earlier recording, reset then): that host list.
@@ -560,7 +627,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// are the PC bits (the console's compression hints are higher); common
 /// (none) is not counted, as it may stand for a write the title promoted
 /// from.
-#[cfg(any(all(windows, feature = "diagnostics"), test))]
+#[cfg(any(windows, test))]
 fn read_only_transition(b: &Barrier) -> bool {
     // Vertex and constant buffer, index buffer, depth read, non-pixel and
     // pixel shader resource, indirect argument, copy source, resolve
@@ -583,6 +650,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        list.note_title_order();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("barrier kinds {:?}", barriers.iter().map(|b| b.kind).collect::<Vec<_>>()));
         let mut host: Vec<Barrier> = barriers
@@ -596,7 +664,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         };
         let buffer_barrier = barriers.iter().any(on_buffer);
         let global_uav = barriers.iter().any(|b| b.kind == 2 && b.first.is_null());
-        if buffer_barrier {
+        let need_buffer_uav = buffer_barrier
+            && (!smart_barriers()
+                || barriers
+                    .iter()
+                    .filter(|b| on_buffer(b))
+                    .any(|b| !read_only_transition(b)));
+        if need_buffer_uav {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             {
@@ -626,8 +700,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            list.breaks.note(crate::drawcost::Cause::Barrier);
         }
-        if buffer_barrier || global_uav {
+        crate::drawcost::add(crate::drawcost::K::TitleBarriers, 1);
+        crate::drawcost::add(crate::drawcost::K::TitleUavBarriers, u64::from(buffer_barrier));
+        if need_buffer_uav || global_uav {
             list.sync_widened();
         }
     }
@@ -643,6 +720,8 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         let barrier = crate::host::transition(&texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        crate::drawcost::add(crate::drawcost::K::Transitions, 1);
+        list.breaks.note(crate::drawcost::Cause::Barrier);
     }
 }
 
@@ -674,9 +753,10 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
+    if host_list(this).is_some()
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
+        && let Some(list) = copy_into(this, to, len)
     {
         list.defer_copy(to, from, len as usize);
     }
@@ -704,10 +784,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(&to, &from) };
+            list.breaks.note(crate::drawcost::Cause::Copy);
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
         ) {
+            let list = copy_into(this, to, a.min(b)).unwrap_or(list);
             list.defer_copy(to, from, a.min(b) as usize);
         }
     }
@@ -836,6 +918,7 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        list.breaks.note(crate::drawcost::Cause::Copy);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -962,6 +1045,7 @@ pub(crate) fn read_back(list: &crate::host::HostList, dst: &CopyLocation, at: [u
             b.map(std::ptr::from_ref),
         )
     };
+    list.breaks.note(crate::drawcost::Cause::Copy);
     let (data, title) = (data as usize, title as usize);
     list.defer_after(move || {
         for &(at, n) in &rows {
@@ -1014,6 +1098,7 @@ extern "system" fn resolve(
         crate::texture::host_writes(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
+        list.breaks.note(crate::drawcost::Cause::Copy);
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
@@ -1096,6 +1181,7 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        list.breaks.note(crate::drawcost::Cause::Clear);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, color, count, rects);
@@ -1142,6 +1228,7 @@ extern "system" fn clear_dsv(
                 rects,
             )
         };
+        list.breaks.note(crate::drawcost::Cause::Clear);
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
@@ -1153,9 +1240,9 @@ extern "system" fn clear_dsv(
 /// `memmove` when both ranges are committed.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(windows)]
-    if let Some(list) = host_list(this)
-        && dst != 0
+    if dst != 0
         && src != 0
+        && let Some(list) = copy_into(this, dst as *const u8, len)
     {
         if src.abs_diff(dst) >= len {
             list.defer_copy(dst as *mut u8, src as *const u8, len as usize);
@@ -1208,6 +1295,12 @@ extern "system" fn resolve_queries(
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
     const PIPELINE_STATISTICS: u32 = 3;
+    #[cfg(windows)]
+    if crate::drawcost::on() {
+        use crate::drawcost::{K, add};
+        add(K::QueryCalls, 1);
+        add(if matches!(kind, OCCLUSION | BINARY) { K::QueryOcclusion } else { K::QueryOther }, u64::from(count));
+    }
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
@@ -1258,7 +1351,17 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// bottom of the pipe `(flags, control, address, size)`. Host lists order
 /// their own work and every submission is waited for, so there is nothing
 /// to do.
-extern "system" fn sync(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {}
+/// `(flags, control, address, size)`: a pipeline sync at the top or bottom
+/// of the pipe. Nothing to record on the host; it orders what the GPU wrote
+/// before it for indirect clamps (`crate::host::WriteHazard::note_order`).
+extern "system" fn sync(this: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
+        list.note_title_order();
+    }
+    #[cfg(not(windows))]
+    let _ = this;
+}
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
@@ -1304,13 +1407,102 @@ struct Upload {
     at: usize,
     #[cfg(windows)]
     len: usize,
+    /// The bytes allocated at `at`: `len`, or with `VICTORY_UPLOAD_POOL` a
+    /// kept block's whole size (`len` up to a multiple of [`POOL_UNIT`]).
+    #[cfg(windows)]
+    size: usize,
+    /// A block the pool takes back when it is let go ([`upload_pool`]).
+    #[cfg(windows)]
+    pooled: bool,
     #[cfg(not(windows))]
     block: Vec<u8>,
 }
 
+/// Whether list upload memory is kept and handed out again
+/// (`VICTORY_UPLOAD_POOL`: `1`, or `abK` with the draw cost profile's A/B
+/// schedule; off by default).
+///
+/// Off, every [`allocate_upload`] is a `VirtualAlloc2` with address
+/// requirements (4 GiB to 2^40) and every block a `VirtualFree` when its list
+/// lets it go: about 110 of each in a world frame of Grand Theft Auto VI
+/// ("list upload memory 110 blocks"). Under Wine on macOS such an allocation
+/// looks for free room from 4 GiB up, asking the kernel about one mapped
+/// region after another (`try_map_free_area`, `mach_vm_region`), since most
+/// of what lies there (Metal's buffers, Rosetta's translations, the host's
+/// libraries) is nothing Wine mapped: milliseconds a call late in a run, and
+/// all of it under Wine's one virtual-memory lock. Every guard fault of a
+/// title thread, every `VirtualProtect` of a copy's take and every
+/// `GetWriteWatch` waits for that lock (sample of run 5k6-1: 1,070 of their
+/// 1,083 samples were that wait, behind 332 samples of these allocations).
+///
+/// On, a block let go stays allocated: its guards are opened and forgotten
+/// as a freed block's are, it is cleared (blocks are handed out zeroed), and
+/// the next ask of its size takes it. Blocks are whole [`POOL_UNIT`]s, the
+/// address space a `VirtualAlloc2` takes anyway. Each ask still registers a
+/// title buffer of its own and each release unregisters it, so the host
+/// copies see what they saw before. Blocks made while the switch was off
+/// (an `abK` stage below K) are freed as before, whenever they go.
+#[cfg(windows)]
+fn upload_pool() -> bool {
+    #[cfg(test)]
+    if UPLOAD_POOL_FOR_TESTS.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<crate::drawcost::Experiment> = std::sync::OnceLock::new();
+    ON.get_or_init(|| {
+        let asked = crate::drawcost::Experiment::parse(std::env::var("VICTORY_UPLOAD_POOL").ok().as_deref(), false);
+        if asked != crate::drawcost::Experiment::Off {
+            tracing::info!(
+                ?asked,
+                "VICTORY_UPLOAD_POOL: list upload memory (list method 0x4a0) is kept and handed out again, \
+                 not allocated and freed each time"
+            );
+        }
+        asked
+    })
+    .on()
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    /// [`upload_pool`] on for the tests of one thread.
+    static UPLOAD_POOL_FOR_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The size kept blocks come in multiples of: the host's allocation
+/// granularity, which every allocation's address space is rounded up to.
+#[cfg(windows)]
+const POOL_UNIT: usize = 64 << 10;
+
+/// The largest block the pool keeps (the title's are a few KiB), and the
+/// most bytes it keeps in all: past either, blocks are allocated and freed
+/// as without the switch.
+#[cfg(windows)]
+const POOL_BLOCK_MOST: usize = 4 << 20;
+#[cfg(windows)]
+const POOL_MOST: usize = 256 << 20;
+
+/// Kept blocks by size, and their bytes in all.
+#[cfg(windows)]
+#[derive(Default)]
+struct UploadPool {
+    free: std::collections::BTreeMap<usize, Vec<usize>>,
+    bytes: usize,
+}
+
+#[cfg(windows)]
+static UPLOAD_POOL: std::sync::Mutex<UploadPool> =
+    std::sync::Mutex::new(UploadPool { free: std::collections::BTreeMap::new(), bytes: 0 });
+
+/// Calls of `VirtualAlloc2` for list upload memory so far (the tests').
+#[cfg(windows)]
+static UPLOAD_ALLOCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Upload {
+    /// `bytes` of zeroed memory in [4 GiB, 2^40), write-watched like the
+    /// title's pools (copies take only written pages); 0 on failure.
     #[cfg(windows)]
-    fn new(len: usize) -> Option<Upload> {
+    fn allocate(bytes: usize) -> usize {
         use windows_sys::Win32::System::Memory::{
             MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE,
             MemExtendedParameterAddressRequirements, PAGE_READWRITE, VirtualAlloc2,
@@ -1324,27 +1516,57 @@ impl Upload {
         let mut parameter = MEM_EXTENDED_PARAMETER::default();
         parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
         parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-        // Watched like the title's pools: copies take only written pages.
+        crate::drawcost::add(crate::drawcost::K::UploadMade, 1);
+        UPLOAD_ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _making = crate::drawcost::span(crate::drawcost::K::UploadMakeTicks);
         // SAFETY: a fresh allocation; the parameter points at `requirements`,
         // which outlives the call.
-        let at = unsafe {
+        unsafe {
             VirtualAlloc2(
                 std::ptr::null_mut(),
                 std::ptr::null(),
-                len,
+                bytes,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
                 &mut parameter,
                 1,
-            )
-        } as usize;
+            ) as usize
+        }
+    }
+
+    #[cfg(windows)]
+    fn new(len: usize) -> Option<Upload> {
+        use crate::drawcost::{K, add};
+        add(K::UploadAsked, 1);
+        // A kept block of the size, or a new one of that whole size.
+        let size = len.checked_next_multiple_of(POOL_UNIT).filter(|&s| s <= POOL_BLOCK_MOST);
+        let (at, size, pooled) = match size.filter(|_| upload_pool()) {
+            Some(size) => {
+                let kept = {
+                    let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                    let kept = pool.free.get_mut(&size).and_then(Vec::pop);
+                    if kept.is_some() {
+                        pool.bytes -= size;
+                    }
+                    kept
+                };
+                match kept {
+                    Some(at) => {
+                        add(K::UploadPooled, 1);
+                        (at, size, true)
+                    }
+                    None => (Self::allocate(size), size, true),
+                }
+            }
+            None => (Self::allocate(len), len, false),
+        };
         if at == 0 {
             return None;
         }
         crate::shadow::register(at, at as u64, len as u64);
         UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS[1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-        Some(Upload { at, len })
+        Some(Upload { at, len, size, pooled })
     }
 
     #[cfg(not(windows))]
@@ -1365,12 +1587,42 @@ impl Upload {
 #[cfg(windows)]
 impl Drop for Upload {
     fn drop(&mut self) {
+        use crate::drawcost::{K, add, span};
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         crate::shadow::unregister(self.at, self.at as u64);
         UPLOADS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         UPLOADS[1].fetch_sub(self.len as u64, std::sync::atomic::Ordering::Relaxed);
-        // Not guarded any more: memory allocated here next is new.
-        crate::watch::title_memory_remapped(self.at, self.len);
+        add(K::UploadLetGo, 1);
+        if self.pooled {
+            // Kept: the block stays mapped, so its guards are opened and
+            // forgotten here, and it is cleared for its next owner (blocks
+            // are handed out zeroed) before any copy can guard it again.
+            {
+                let _forgetting = span(K::UploadForgetTicks);
+                let (at, len) = (self.at, self.len);
+                crate::watch::title_memory_recycled(at, len, || {
+                    let _clearing = span(K::UploadClearTicks);
+                    // SAFETY: our allocation of at least `len` bytes, which
+                    // nothing else writes: its list let it go and the lists
+                    // that read its copy have run.
+                    unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+                });
+            }
+            let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.bytes + self.size <= POOL_MOST {
+                pool.bytes += self.size;
+                pool.free.entry(self.size).or_default().push(self.at);
+                add(K::UploadKept, 1);
+                return;
+            }
+            // The pool is full: freed, as a block of no pool is.
+        } else {
+            let _forgetting = span(K::UploadForgetTicks);
+            // Not guarded any more: memory allocated here next is new.
+            crate::watch::title_memory_remapped(self.at, self.len);
+        }
+        add(K::UploadFreed, 1);
+        let _freeing = span(K::UploadFreeTicks);
         // SAFETY: our allocation; lists that still use its copy hold that.
         unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) };
     }
@@ -1693,6 +1945,11 @@ extern "system" fn execute_indirect(
             *kind
         };
         with_state(this, |list, s| {
+            let list = if s.clamp_cut_wanted(list, (kind, stride, max), address, counter) {
+                cut_for_clamp(this, list, s).unwrap_or(list)
+            } else {
+                list
+            };
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -1706,6 +1963,7 @@ extern "system" fn execute_indirect(
     if ran {
         return;
     }
+    crate::drawcost::add(crate::drawcost::K::Dropped, 1);
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1745,6 +2003,72 @@ pub(crate) fn take_counts() -> (u64, u64) {
 }
 
 
+/// Whether `barrier_groups` and legacy buffer barriers skip emitting a global
+/// UAV barrier when no barrier in the call synchronizes a prior UAV/buffer
+/// write. On by default; `VICTORY_SMART_BARRIERS=0` restores unconditional
+/// global UAV barriers.
+#[cfg(windows)]
+fn smart_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SMART_BARRIERS").map_or(true, |v| v != "0"))
+}
+
+/// Whether an enhanced `Barrier(count, groups)` call needs a host global UAV
+/// barrier. All three D3D12 barrier structs (`GLOBAL` 16B, `TEXTURE` 64B,
+/// `BUFFER` 40B) begin with `(SyncBefore, SyncAfter, AccessBefore, AccessAfter)`.
+#[cfg(windows)]
+fn barrier_groups_need_uav(count: u32, groups_ptr: *const u8) -> bool {
+    if groups_ptr.is_null() {
+        return true;
+    }
+    const ACCESS_COMMON: u32 = 0;
+    const ACCESS_UAV: u32 = 0x80;
+    const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+    // Read-only accesses (vertex/cbv, index, dsv-read, srv, indirect,
+    // copy-src, resolve-src, shading-rate-src, video/rt-as-read).
+    const ACCESS_READ_ONLY: u32 =
+        0x1 | 0x2 | 0x10 | 0x40 | 0x100 | 0x400 | 0x1000 | 0x2000 | 0x1_0000;
+    // SAFETY: the title passes `count` groups of 16 bytes: (type, num, ptr).
+    let groups = unsafe { std::slice::from_raw_parts(groups_ptr.cast::<[u32; 4]>(), count as usize) };
+    for g in groups {
+        let kind = g[0];
+        let num = g[1] as usize;
+        let ptr = (u64::from(g[2]) | (u64::from(g[3]) << 32)) as *const u8;
+        if num == 0 {
+            continue;
+        }
+        if ptr.is_null() {
+            return true;
+        }
+        let stride: usize = match kind {
+            0 => 16, // D3D12_GLOBAL_BARRIER
+            1 => 64, // D3D12_TEXTURE_BARRIER
+            2 => 40, // D3D12_BUFFER_BARRIER
+            _ => return true,
+        };
+        for i in 0..num {
+            // SAFETY: `ptr` holds `num` barriers of `stride` bytes.
+            let hdr = unsafe { ptr.add(i * stride).cast::<[u32; 4]>().read_unaligned() };
+            let (sync_before, _sync_after, access_before, _access_after) =
+                (hdr[0], hdr[1], hdr[2], hdr[3]);
+            if sync_before == 0 || access_before == ACCESS_NO_ACCESS {
+                continue;
+            }
+            if access_before == ACCESS_COMMON || (access_before & ACCESS_UAV) != 0 {
+                return true;
+            }
+            // Non-texture barriers with any non-read-only write access (e.g.
+            // copy-dest or stream-out on a buffer) still order through UAV.
+            // Texture RTV/DSV/CopyDest transitions are already ordered by
+            // `ensure_state` on the host `ID3D12Resource`.
+            if kind != 1 && (access_before & !ACCESS_READ_ONLY) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
 /// global barriers with layouts instead of states. Every host use of a
 /// title texture (clears, copies) moves its host copy to the state it needs
@@ -1756,6 +2080,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        list.note_title_order();
         // Which kinds of barriers (0 global, 1 texture, 2 buffer) and how many.
         #[cfg(feature = "diagnostics")]
         if !_groups.is_null() {
@@ -1767,6 +2092,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                 groups.iter().map(|g| u64::from(g[1])).sum(),
             );
         }
+        if smart_barriers() && !barrier_groups_need_uav(count, _groups) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GroupCalls, 1);
         // SAFETY: the same layout; no resource named.
@@ -1774,6 +2102,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
             unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        list.breaks.note(crate::drawcost::Cause::Barrier);
+        crate::drawcost::add(crate::drawcost::K::TitleBarriers, 1);
+        crate::drawcost::add(crate::drawcost::K::TitleUavBarriers, 1);
         list.sync_widened();
     }
     #[cfg(not(windows))]
@@ -2108,6 +2439,157 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// A list and its allocator, for the upload memory tests.
+    #[cfg(windows)]
+    fn upload_list() -> (This, This) {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        (list, allocator)
+    }
+
+    /// Closes and resets the list, as a title does between recordings: what
+    /// it owned goes.
+    #[cfg(windows)]
+    fn close_and_reset((list, allocator): (This, This)) {
+        assert_eq!(close(list), S_OK);
+        assert_eq!(reset(list, allocator, std::ptr::null()), S_OK);
+    }
+
+    #[cfg(windows)]
+    fn release_upload_list((list, allocator): (This, This)) {
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
+    }
+
+    /// The last upload block of `list`: where it is, the bytes allocated
+    /// there, and whether the pool takes it back.
+    #[cfg(windows)]
+    fn last_upload(list: This) -> (usize, usize, bool) {
+        // SAFETY: the list is ours.
+        let uploads = unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap();
+        let block = uploads.last().expect("a block");
+        (block.at, block.size, block.pooled)
+    }
+
+    /// `VICTORY_UPLOAD_POOL` is off unless asked for, and then every block
+    /// is an allocation of its own, of the bytes asked for, freed when its
+    /// list lets it go.
+    #[cfg(windows)]
+    #[test]
+    fn list_upload_memory_is_allocated_each_time_unless_the_pool_is_asked_for() {
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(
+            crate::drawcost::Experiment::parse(None, false),
+            crate::drawcost::Experiment::Off,
+            "off by default"
+        );
+        // A suite run with the switch set tests the pool everywhere.
+        if std::env::var_os("VICTORY_UPLOAD_POOL").is_some() {
+            return;
+        }
+        assert!(!upload_pool());
+        let lists = upload_list();
+        // A size no other test asks for (three units and a bit).
+        let asked = 3 * POOL_UNIT + 4000;
+        let made = UPLOAD_ALLOCATIONS.load(Relaxed);
+        let kept = UPLOAD_POOL.lock().unwrap().free.get(&(4 * POOL_UNIT)).map_or(0, Vec::len);
+        for round in 0..2u8 {
+            let p = allocate_upload(lists.0, asked as u64, 16);
+            assert!(!p.is_null() && (1 << 32..1 << 40).contains(&(p as usize)), "{p:p}");
+            let (at, size, pooled) = last_upload(lists.0);
+            assert_eq!((size, pooled), (asked + 16, false), "the bytes asked for, and no pool");
+            assert!(at <= p as usize && p as usize + asked <= at + size);
+            // SAFETY: `asked` bytes were handed out.
+            unsafe {
+                assert!(std::slice::from_raw_parts(p, asked).iter().all(|&b| b == 0), "zeroed");
+                p.write_bytes(0xa0 | round, asked);
+            }
+            close_and_reset(lists);
+        }
+        assert!(UPLOAD_ALLOCATIONS.load(Relaxed) >= made + 2, "an allocation for each");
+        assert_eq!(
+            UPLOAD_POOL.lock().unwrap().free.get(&(4 * POOL_UNIT)).map_or(0, Vec::len),
+            kept,
+            "nothing kept"
+        );
+        release_upload_list(lists);
+    }
+
+    /// `VICTORY_UPLOAD_POOL`: a block let go is handed out again for the next
+    /// ask of its size, zeroed and with no guard left on it; a copy that
+    /// took and guarded it does not make its next owner's store fault
+    /// unseen, and a block too big for the pool is allocated and freed as
+    /// without the switch.
+    #[cfg(windows)]
+    #[test]
+    fn kept_list_upload_memory_comes_back_cleared_and_open() {
+        use crate::watch::PAGE;
+        use std::sync::atomic::Ordering::Relaxed;
+        UPLOAD_POOL_FOR_TESTS.with(|p| p.set(true));
+        let lists = upload_list();
+        // A size no other test asks for (five units and a bit).
+        let asked = 5 * POOL_UNIT + 300;
+        let size = 6 * POOL_UNIT;
+        let p = allocate_upload(lists.0, asked as u64, 0x100);
+        assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
+        assert!((1 << 32..1 << 40).contains(&(p as usize)), "{p:p}");
+        let (at, got, pooled) = last_upload(lists.0);
+        assert_eq!((got, pooled), (size, true), "whole units, the pool's");
+        // SAFETY: `asked` bytes were handed out.
+        unsafe { p.write_bytes(0xab, asked) };
+        // A copy takes the block: its pages are guarded now.
+        let copy = crate::watch::track(at, size, false).expect("list upload memory is tracked");
+        assert_eq!(copy.take(at, at + size), [(at, at + size)]);
+        assert!(crate::watch::read_only(at) && crate::watch::read_only(at + size - PAGE));
+        // Let go: kept, open and cleared.
+        let made = UPLOAD_ALLOCATIONS.load(Relaxed);
+        close_and_reset(lists);
+        assert!(crate::watch::writable(at) && crate::watch::writable(at + size - PAGE), "no guard left on it");
+        assert_eq!(UPLOAD_POOL.lock().unwrap().free.get(&size).map(Vec::as_slice), Some(&[at][..]), "kept");
+        // The next ask of that size takes it: the same block, zeroed, and
+        // no allocation was made for it.
+        let q = allocate_upload(lists.0, asked as u64, 0x100);
+        assert_eq!(q, p, "the kept block");
+        assert_eq!(last_upload(lists.0), (at, size, true));
+        assert!(UPLOAD_POOL.lock().unwrap().free.get(&size).is_none_or(Vec::is_empty), "taken");
+        // SAFETY: `asked` bytes were handed out, in a block of `size`.
+        unsafe {
+            assert!(std::slice::from_raw_parts(at as *const u8, size).iter().all(|&b| b == 0), "cleared");
+            q.write_bytes(0xcd, asked);
+        }
+        // The copy that still holds the memory takes it again (all of it
+        // changed), and guards it: the new owner's next store is seen.
+        assert_eq!(copy.take(at, at + size), [(at, at + size)]);
+        assert!(crate::watch::read_only(at));
+        // SAFETY: a byte of the block handed out.
+        unsafe { q.add(8).write_volatile(1) };
+        assert!(copy.changed(q as usize / PAGE), "a store after the take is seen");
+        // Another size is another block, and one too big for the pool is
+        // nobody's to keep.
+        let other = allocate_upload(lists.0, (asked + POOL_UNIT) as u64, 16);
+        assert!(!other.is_null() && last_upload(lists.0).0 != at);
+        assert_eq!(last_upload(lists.0).1, size + POOL_UNIT);
+        let big = allocate_upload(lists.0, (POOL_BLOCK_MOST + 1) as u64, 16);
+        assert!(!big.is_null());
+        assert_eq!(last_upload(lists.0).1, POOL_BLOCK_MOST + 1 + 16, "the bytes asked for");
+        assert!(!last_upload(lists.0).2, "not the pool's");
+        assert!(UPLOAD_ALLOCATIONS.load(Relaxed) >= made + 2, "allocations for the other two only");
+        drop(copy);
+        close_and_reset(lists);
+        {
+            let pool = UPLOAD_POOL.lock().unwrap();
+            assert_eq!(pool.free.get(&size).map(Vec::as_slice), Some(&[at][..]), "kept again");
+            assert_eq!(pool.free.get(&(size + POOL_UNIT)).map(Vec::len), Some(1), "and the other size");
+            assert!(pool.free.get(&(POOL_BLOCK_MOST + 1 + 16)).is_none(), "the big one went");
+        }
+        UPLOAD_POOL_FOR_TESTS.with(|p| p.set(false));
+        release_upload_list(lists);
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the

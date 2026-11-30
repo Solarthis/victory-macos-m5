@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 use crate::structure::Map;
 
+mod sink;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
 
@@ -17,6 +19,7 @@ enum TypeDef {
     Void,
     Int(u32),
     Float,
+    Half,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
@@ -94,6 +97,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -232,6 +237,9 @@ impl Module {
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
@@ -593,6 +601,125 @@ impl Module {
         }
     }
 
+    fn signature_channel(&self, op: &Op, opcode: u32) -> Option<(usize, u8)> {
+        let Op::Call(f, args) = op else {
+            return None;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.")
+            || self.int_value(*args.first()?) != Some(i64::from(opcode))
+        {
+            return None;
+        }
+        Some((
+            self.int_value(*args.get(1)?)? as usize,
+            self.int_value(*args.get(3)?)? as u8,
+        ))
+    }
+
+    /// Channel masks of the signature calls that the bitcode writer keeps.
+    pub fn signature_usage(&self, opcode: u32, elements: usize) -> Vec<u8> {
+        let plan = self.plan();
+        let mut usage = vec![0; elements];
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if plan.live[i as usize]
+                    && let Some((element, col)) =
+                        self.signature_channel(&self.insts[i as usize].op, opcode)
+                {
+                    usage[element] |= 1 << col;
+                }
+            }
+        }
+        usage
+    }
+
+    /// Retargets signature intrinsics to new element IDs and relative columns.
+    /// Missing stores are dead outputs. Missing loads are already dead SSA values.
+    pub fn remap_signature(
+        &mut self,
+        opcode: u32,
+        channels: &[[Option<(usize, u8)>; 4]],
+        stores: bool,
+    ) {
+        let mut removed = vec![false; self.insts.len()];
+        for (i, remove) in removed.iter_mut().enumerate() {
+            let Some((id, col)) = self.signature_channel(&self.insts[i].op, opcode) else {
+                continue;
+            };
+            let Some((id, col)) = channels[id][usize::from(col)] else {
+                *remove = stores;
+                continue;
+            };
+            let (id, col) = (self.i32(id as u32), self.i8(col));
+            let Op::Call(_, args) = &mut self.insts[i].op else {
+                unreachable!()
+            };
+            args[1] = id;
+            args[3] = col;
+        }
+        if stores {
+            for block in &mut self.blocks {
+                block.body.retain(|&i| !removed[i as usize]);
+            }
+        }
+    }
+
+    /// Makes the 32-bit float signature calls `opcode` on the elements set
+    /// in `narrow` 16-bit ones: a stored value is truncated before its
+    /// store, a loaded one extended after its load (readers keep the load's
+    /// value id, which becomes the extension).
+    pub fn narrow_signature(&mut self, opcode: u32, narrow: &[bool], stores: bool) {
+        let (half, float) = (self.half(), self.float());
+        for b in 0..self.blocks.len() {
+            let mut body = Vec::with_capacity(self.blocks[b].body.len());
+            for i in std::mem::take(&mut self.blocks[b].body) {
+                let narrowed = self
+                    .signature_channel(&self.insts[i as usize].op, opcode)
+                    .is_some_and(|(id, _)| narrow.get(id) == Some(&true));
+                if !narrowed {
+                    body.push(i);
+                    continue;
+                }
+                let Op::Call(f, mut args) = self.insts[i as usize].op.clone() else {
+                    unreachable!()
+                };
+                let old = &self.funcs[f as usize];
+                let (name, attr) = (old.name.replace(".f32", ".f16"), old.attr);
+                let params: Vec<Ty> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &a)| if stores && n == 4 { half } else { self.type_of(a) })
+                    .collect();
+                let ret = if stores { self.void() } else { half };
+                let ty = self.func_ty(ret, params);
+                self.ptr(ty);
+                let V::Func(f) = self.function(&name, ty, attr, false) else {
+                    unreachable!()
+                };
+                let new = self.insts.len() as u32;
+                if stores {
+                    self.insts.push(Inst {
+                        ty: half,
+                        op: Op::Cast(Cast::FpTrunc, args[4]),
+                    });
+                    args[4] = V::Inst(new);
+                    self.insts[i as usize].op = Op::Call(f, args);
+                } else {
+                    self.insts.push(Inst {
+                        ty: half,
+                        op: Op::Call(f, args),
+                    });
+                    self.insts[i as usize] = Inst {
+                        ty: float,
+                        op: Op::Cast(Cast::FpExt, V::Inst(new)),
+                    };
+                }
+                body.extend([new, i]);
+            }
+            self.blocks[b].body = body;
+        }
+    }
+
     /// Calls of functions named `name` that [`Module::write`] writes, and the
     /// blocks holding them.
     #[cfg(test)]
@@ -633,6 +760,122 @@ impl Module {
     #[cfg(test)]
     pub fn written_calls(&self, name: &str) -> usize {
         self.written_call_blocks(name).len()
+    }
+
+    /// Argument `arg` (the opcode is argument 0) of each written call of
+    /// functions named `name`, as the 32 bits it holds where it is an
+    /// expression over constants.
+    #[cfg(test)]
+    pub fn constant_call_args(&self, name: &str, arg: usize) -> Vec<Option<u32>> {
+        let plan = self.plan();
+        let mut known = HashMap::new();
+        let mut out = Vec::new();
+        for &b in &plan.layout {
+            for &i in &self.blocks[b].body {
+                if plan.live[i as usize]
+                    && let Op::Call(f, args) = &self.insts[i as usize].op
+                    && self.funcs[*f as usize].name == name
+                {
+                    out.push(self.constant_bits(args[arg], &mut known));
+                }
+            }
+        }
+        out
+    }
+
+    /// `v` as [`Module::constant_call_args`] works an argument out.
+    #[cfg(test)]
+    pub fn constant_value(&self, v: V) -> Option<u32> {
+        self.constant_bits(v, &mut HashMap::new())
+    }
+
+    #[cfg(test)]
+    fn constant_bits(&self, v: V, known: &mut HashMap<V, Option<u32>>) -> Option<u32> {
+        if let Some(&x) = known.get(&v) {
+            return x;
+        }
+        let bits = |ty: Ty| match self.types[ty.0 as usize] {
+            TypeDef::Int(n @ (1 | 32)) => Some(n),
+            _ => None,
+        };
+        let x = match v {
+            V::Const(i) => match self.consts[i as usize] {
+                (ty, Const::Int(x)) => {
+                    bits(ty).map(|n| if n == 1 { x as u32 & 1 } else { x as u32 })
+                }
+                (_, Const::Float(x)) => Some(x),
+                _ => None,
+            },
+            V::Inst(i) => {
+                let inst = &self.insts[i as usize];
+                match inst.op {
+                    Op::Bin(op, a, b) => (|| {
+                        let n = bits(inst.ty)?;
+                        let (a, b) = (self.constant_bits(a, known)?, self.constant_bits(b, known)?);
+                        let x = match op {
+                            Bin::Add => a.wrapping_add(b),
+                            Bin::Sub => a.wrapping_sub(b),
+                            Bin::Mul => a.wrapping_mul(b),
+                            Bin::Shl => a.checked_shl(b)?,
+                            Bin::LShr => a.checked_shr(b)?,
+                            Bin::AShr => (a as i32).checked_shr(b)? as u32,
+                            Bin::And => a & b,
+                            Bin::Or => a | b,
+                            Bin::Xor => a ^ b,
+                            Bin::UDiv | Bin::SDiv | Bin::URem => return None,
+                        };
+                        (n == 32 || matches!(op, Bin::And | Bin::Or | Bin::Xor)).then_some(x)
+                    })(),
+                    Op::Cmp(p, a, b) => (|| {
+                        bits(self.type_of(a)).filter(|&n| n == 32)?;
+                        let (a, b) = (self.constant_bits(a, known)?, self.constant_bits(b, known)?);
+                        let (sa, sb) = (a as i32, b as i32);
+                        Some(u32::from(match p {
+                            pred::EQ => a == b,
+                            pred::NE => a != b,
+                            pred::IUGT => a > b,
+                            pred::IUGE => a >= b,
+                            pred::IULT => a < b,
+                            pred::IULE => a <= b,
+                            pred::SGT => sa > sb,
+                            pred::SGE => sa >= sb,
+                            pred::SLT => sa < sb,
+                            pred::SLE => sa <= sb,
+                            _ => return None,
+                        }))
+                    })(),
+                    Op::Select(c, t, f) => (|| {
+                        let c = self.constant_bits(c, known)?;
+                        let (t, f) = (self.constant_bits(t, known)?, self.constant_bits(f, known)?);
+                        Some(if c != 0 { t } else { f })
+                    })(),
+                    Op::Cast(Cast::Bitcast, a) => {
+                        let both = [inst.ty, self.type_of(a)].iter().all(|t| {
+                            matches!(self.types[t.0 as usize], TypeDef::Int(32) | TypeDef::Float)
+                        });
+                        if both {
+                            self.constant_bits(a, known)
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Cast(op @ (Cast::UiToFp | Cast::SiToFp), a) => (|| {
+                        let int = self.types[self.type_of(a).0 as usize] == TypeDef::Int(32);
+                        let float = self.types[inst.ty.0 as usize] == TypeDef::Float;
+                        let a = self.constant_bits(a, known).filter(|_| int && float)?;
+                        Some(if op == Cast::UiToFp {
+                            (a as f32).to_bits()
+                        } else {
+                            (a as i32 as f32).to_bits()
+                        })
+                    })(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        known.insert(v, x);
+        x
     }
 
     /// The blocks, instructions (phis included) and conditional branches
@@ -807,6 +1050,7 @@ impl Module {
             match t {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
